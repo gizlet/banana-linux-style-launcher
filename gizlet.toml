@@ -1,0 +1,93 @@
+id = "io.gizlet.banana-style-launcher"
+version = "0.1.0"
+name = "Banana Style Launcher"
+kind = "app"
+category = "app"
+subcategories = ["launcher"]
+permissions = [
+  "apps.read",
+  "apps.launch",
+  "status.read",
+  "system.open",
+  "device.control",
+  "fs.external",
+  "saves.manage",
+  "packages.manage",
+]
+description = "A BananaOS-inspired pixel-art custom home screen for Gizlet OS with dark and light themes, 7 accents, smart platform shelves, A-Z search, quick controls, file browser, save vault, and storage tools."
+color = "#F0B429"
+license = "MIT"
+runtime = 1
+icon = "store/icon.png"
+cover = "store/cover.png"
+screenshots = [
+  "store/screenshots/01-home-dark.png",
+  "store/screenshots/02-library.png",
+  "store/screenshots/03-home-light.png",
+  "store/screenshots/04-tools-hub.png",
+  "store/screenshots/05-quick-menu.png",
+  "store/screenshots/06-about-bananaos.png",
+]
+
+[names]
+zh-CN = "香蕉像素启动器"
+
+[descriptions]
+zh-CN = "致敬 BananaOS 的质子 OS 像素风自定义主屏启动器：内置暗/浅双主题与 7 种强调色、智能平台货架、字母快筛、快捷控制面板、外部文件管理、存档保险箱与存储工具，完整示范 launcher 类 Gizlet 能力。"
+
+[links]
+website = "https://github.com/gizlet/banana-linux-style-launcher"
+
+[about]
+en = "store/about.en.md"
+zh-CN = "store/about.zh-CN.md"
+
+[[controls]]
+button = "dpad"
+action = "Move focus across shelves, apps, and menus"
+actions = { zh-CN = "在货架、应用与菜单间移动焦点" }
+
+[[controls]]
+button = "a"
+action = "Open shelf, launch or resume app, confirm"
+actions = { zh-CN = "进入货架、启动或继续应用、确认操作" }
+
+[[controls]]
+button = "b"
+action = "Back or close modal"
+actions = { zh-CN = "返回上一页或关闭弹窗" }
+
+[[controls]]
+button = "x"
+action = "Home: resume audio or quick launch; Library: app options"
+actions = { zh-CN = "首页恢复播放或快启；列表打开应用选项" }
+
+[[controls]]
+button = "y"
+action = "Home: toggle Dark/Light theme; Library: toggle Favorite"
+actions = { zh-CN = "首页切换暗/浅主题；列表切换收藏" }
+
+[[controls]]
+button = "l"
+action = "Previous shelf, page, or tab"
+actions = { zh-CN = "切换上一个货架、字母或页签" }
+
+[[controls]]
+button = "r"
+action = "Next shelf, page, or tab"
+actions = { zh-CN = "切换下一个货架、字母或页签" }
+
+[[controls]]
+button = "select"
+action = "Open A-Z quick filter and search"
+actions = { zh-CN = "打开 A-Z 字母快速筛选与搜索" }
+
+[[controls]]
+button = "start"
+action = "Open Quick Menu and device controls"
+actions = { zh-CN = "打开快捷控制与设置菜单" }
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/banana-style-launcher"

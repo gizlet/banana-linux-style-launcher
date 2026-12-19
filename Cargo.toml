@@ -1,0 +1,28 @@
+[package]
+name = "banana-style-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "BananaOS-style pixel-art custom home screen launcher example for Gizlet OS"
+
+[dependencies]
+libc = "0.2"
+raylib-sys = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+qrcode = { version = "0.14", default-features = false }
+gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.1.0", features = ["raylib"] }
+
+[features]
+# Handheld build links Gizlet runtime 1's libraylib.so and reads gamepad input via evdev.
+gizlet-os = ["raylib-sys/nobuild", "gizlet-device-input/evdev"]
+
+[lib]
+name = "banana_style_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "banana-style-launcher"
+path = "src/main.rs"
+test = false
