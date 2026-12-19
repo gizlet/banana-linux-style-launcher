@@ -1,14 +1,16 @@
-//! Entry point for Banana Style Launcher — an official full-featured custom
-//! home-screen launcher example for Gizlet OS.
+//! Entry point for Banana Style Launcher — a full-featured BananaOS-inspired
+//! launcher for Gizlet OS supporting both direct secondary launch (pressing A
+//! from Home/Store) and full Home Launcher replacement (`GIZLET_HOST_SOCK`).
 //!
-//! Normal handheld / mock usage:
+//! Home Launcher / mock usage:
 //!   GIZLET_HOST_SOCK=/path/to/sock banana-style-launcher
 //!
-//! Direct launch from Apps before permissions / home launcher setup:
-//!   Opens cleanly into an interactive Setup Guide & Theme Preview (never crashes).
+//! Direct secondary launch on Gizlet OS (via `GIZLET_BROKER`):
+//!   Uses a lightweight parent supervisor that frees KMS/DRM/EGL/audio while
+//!   launching apps via `gizlet run <ID>`, then brings Banana Style Launcher back.
 //!
 //! Inspection without opening a window:
-//!   GIZLET_HOST_SOCK=/path/to/sock banana-style-launcher --list
+//!   banana-style-launcher --list
 //!
 //! Standalone local preview (without `gizlet host mock`):
 //!   banana-style-launcher --demo [--lang zh-CN] [--width 1024 --height 768]
@@ -21,18 +23,31 @@
 
 use banana_style_launcher::app::{LauncherApp, Modal, Screen};
 use banana_style_launcher::audio::{OtherAudio, SoundBank};
-use banana_style_launcher::host::HostClient;
+use banana_style_launcher::host::{
+    HostClient, broker_env_present, clear_secondary_launch_request, fetch_store_updates,
+    gizlet_cli, read_secondary_launch_request, write_secondary_launch_request,
+};
 use banana_style_launcher::i18n::Lang;
-use banana_style_launcher::render::{Renderer, find_assets_dir, grid_cols_for_size};
-use banana_style_launcher::state::ShelfKind;
+use banana_style_launcher::render::{
+    Renderer, find_assets_dir, grid_cols_for_size, lib_grid_cols_for_size,
+};
+use banana_style_launcher::state::{LibraryView, ShelfKind};
 use banana_style_launcher::store;
 use banana_style_launcher::theme::{AccentId, ThemeMode};
 use gizlet_device_input::{Button, Input};
 use raylib_sys as rl;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+static STOP_SUPERVISOR: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_supervisor_signal(_sig: libc::c_int) {
+    STOP_SUPERVISOR.store(true, Ordering::SeqCst);
+}
 
 const ALL_BUTTONS: [Button; 14] = [
     Button::Up,
@@ -60,6 +75,9 @@ struct CliArgs {
     version_only: bool,
     list_only: bool,
     demo: bool,
+    secondary_ui: bool,
+    return_app: Option<String>,
+    launch_error: Option<String>,
     lang: String,
     width: i32,
     height: i32,
@@ -84,6 +102,9 @@ fn parse_args() -> CliArgs {
         version_only: false,
         list_only: false,
         demo: false,
+        secondary_ui: false,
+        return_app: None,
+        launch_error: None,
         lang: std::env::var("GIZLET_LANG")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -102,6 +123,17 @@ fn parse_args() -> CliArgs {
             "--version" | "-V" => out.version_only = true,
             "--list" => out.list_only = true,
             "--demo" => out.demo = true,
+            "--secondary-ui" => out.secondary_ui = true,
+            "--return-app" => {
+                if let Some(v) = it.next() {
+                    out.return_app = Some(v);
+                }
+            }
+            "--launch-error" => {
+                if let Some(v) = it.next() {
+                    out.launch_error = Some(v);
+                }
+            }
             "--no-welcome" => out.no_welcome = true,
             "--lang" => {
                 if let Some(v) = it.next() {
@@ -159,24 +191,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let is_capture = args.capture_dir.is_some()
+        || args.capture_store_dir.is_some()
+        || args.capture_sizes_dir.is_some();
+
+    // Secondary-launch supervisor loop: when opened directly on Gizlet OS without GIZLET_HOST_SOCK
+    // (pressing A in Apps or Store), this tiny parent process never opens DRM/EGL or audio; it runs
+    // the UI in a child (`--secondary-ui`) so launching any app via `gizlet run <ID>` gets 100% of
+    // the display, sound card, and RAM, then brings Banana Style Launcher right back on exit.
+    let has_host_sock =
+        std::env::var_os(banana_style_launcher::host::ENV_SOCK).is_some_and(|p| !p.is_empty());
+    if !args.secondary_ui
+        && !args.list_only
+        && !args.demo
+        && !is_capture
+        && !has_host_sock
+        && broker_env_present()
+        && HostClient::from_broker(None).is_ok()
+    {
+        return run_secondary_supervisor();
+    }
+
     let boot_t0 = Instant::now();
-    let host = if args.demo && std::env::var_os(banana_style_launcher::host::ENV_SOCK).is_none() {
+    let host = if args.secondary_ui {
+        match HostClient::from_broker(args.return_app.clone()) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("banana-style-launcher: gizlet broker failed: {e}; entering setup guide");
+                HostClient::unconnected(Some(e.to_string()))
+            }
+        }
+    } else if args.demo && !has_host_sock {
         HostClient::standalone(&args.lang)
     } else {
         match HostClient::from_env() {
             Some(Ok(h)) => h,
             Some(Err(e)) => {
                 eprintln!(
-                    "banana-style-launcher: GIZLET_HOST_SOCK failed: {e}; entering setup guide"
+                    "banana-style-launcher: GIZLET_HOST_SOCK failed: {e}; trying broker fallback"
                 );
-                HostClient::unconnected(Some(e.to_string()))
+                match HostClient::from_broker(args.return_app.clone()) {
+                    Ok(b) => b,
+                    Err(_) => HostClient::unconnected(Some(e.to_string())),
+                }
             }
             None if args.demo => HostClient::standalone(&args.lang),
-            None => {
-                // Installing an app grants zero permissions, so opening directly from Apps
-                // runs without GIZLET_HOST_SOCK. Never crash: show the interactive setup guide.
-                HostClient::unconnected(None)
-            }
+            None => match HostClient::from_broker(args.return_app.clone()) {
+                Ok(b) => b,
+                Err(_) => HostClient::unconnected(None),
+            },
         }
     };
 
@@ -184,14 +247,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return print_summary(host);
     }
 
-    let is_capture = args.capture_dir.is_some()
-        || args.capture_store_dir.is_some()
-        || args.capture_sizes_dir.is_some();
     let persist = !is_capture && !host.is_standalone();
     let mut app = LauncherApp::new(host, persist, args.no_welcome || is_capture);
+    if let Some(err) = args.launch_error {
+        app.toast(err, true);
+    }
     let assets_dir = find_assets_dir();
 
-    // Background public Gizlet Store catalog fetch (no host permission required).
+    // Background public Gizlet Store catalog fetch (works in both Home Launcher and Secondary modes).
     let (picks_tx, picks_rx) = mpsc::channel();
     if !is_capture
         && !app.host.kids_mode()
@@ -201,7 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::spawn(move || {
             let mut wait = Duration::from_secs(2);
             loop {
-                if let Ok(found) = store::fetch_picks(12) {
+                if let Ok(found) = store::fetch_picks(48) {
                     let _ = picks_tx.send(found);
                     return;
                 }
@@ -210,6 +273,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+
+    // Background `gizlet store updates` check for Secondary mode (never blocks cold startup).
+    let (updates_tx, updates_rx) = mpsc::channel();
+    if !is_capture && app.host.is_secondary() {
+        std::thread::spawn(move || {
+            if let Ok(ids) = fetch_store_updates() {
+                let _ = updates_tx.send(ids);
+            }
+        });
+    }
+
+    let (store_act_tx, store_act_rx) = mpsc::channel();
 
     let other_audio = if is_capture {
         OtherAudio::default()
@@ -319,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut prev_stick_dir = [false; 4];
     let mut dir_hold_timer = [0.0f32; 4];
     let mut last_time = unsafe { rl::GetTime() };
+    let mut last_sysfs_poll = Instant::now();
 
     while !app.should_exit && !unsafe { rl::WindowShouldClose() } {
         let frame_t0 = Instant::now();
@@ -328,11 +404,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let (sw, sh) = unsafe { (rl::GetScreenWidth().max(1), rl::GetScreenHeight().max(1)) };
         app.grid_cols = grid_cols_for_size(sw, sh);
+        app.lib_grid_cols = lib_grid_cols_for_size(sw, sh);
         app.other_audio = other_audio.playing();
         app.tick(dt);
 
+        if app.host.is_secondary() && last_sysfs_poll.elapsed() >= Duration::from_secs(3) {
+            if let Some(st) = app.host.refresh_broker_status() {
+                app.status = st;
+            }
+            last_sysfs_poll = Instant::now();
+        }
+
         if let Ok(found) = picks_rx.try_recv() {
             app.set_store_picks(found);
+        }
+        if let Ok(update_ids) = updates_rx.try_recv() {
+            app.apply_store_updates(&update_ids);
+        }
+        if let Ok(act_res) = store_act_rx.try_recv() {
+            app.apply_store_action_result(act_res);
+        }
+        if let Some((repo, upgrade_id, label)) = app.pending_store_action.take() {
+            let tx = store_act_tx.clone();
+            std::thread::spawn(move || {
+                let res = store::broker_install_or_upgrade(&repo, upgrade_id.as_deref(), &label);
+                let _ = tx.send(res);
+            });
         }
 
         let frame = input.read(now);
@@ -403,12 +500,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     app.save_if_enabled();
+    if let Some(launch_id) = app.secondary_launch_id.take()
+        && let Err(e) = write_secondary_launch_request(&launch_id)
+    {
+        eprintln!("banana-style-launcher: cannot write launch handoff for {launch_id}: {e}");
+    }
     let exit_code = app.exit_code;
     cleanup(renderer, sounds, device_batch);
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
     Ok(())
+}
+
+/// Lightweight parent loop for direct secondary launch on Gizlet OS (when opened via A/Open
+/// without `GIZLET_HOST_SOCK`). Keeps DRM/EGL and audio completely closed in the parent so
+/// `gizlet run <ID>` receives the entire handheld display, sound card, and RAM.
+fn run_secondary_supervisor() -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_supervisor_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_supervisor_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            handle_supervisor_signal as *const () as libc::sighandler_t,
+        );
+    }
+    let exe = std::env::current_exe()?;
+    let passthrough: Vec<String> = std::env::args().skip(1).collect();
+    let mut return_app: Option<String> = None;
+    let mut launch_error: Option<String> = None;
+
+    loop {
+        if STOP_SUPERVISOR.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        clear_secondary_launch_request();
+        let mut ui = Command::new(&exe);
+        ui.args(&passthrough).arg("--secondary-ui");
+        if let Some(ref app_id) = return_app {
+            ui.args(["--return-app", app_id]);
+        }
+        if let Some(ref err) = launch_error {
+            ui.args(["--launch-error", err]);
+        }
+        let status = ui.status()?;
+        launch_error = None;
+
+        if STOP_SUPERVISOR.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(target_id) = read_secondary_launch_request() else {
+            if let Some(code) = status.code()
+                && code != 0
+            {
+                std::process::exit(code);
+            }
+            return Ok(());
+        };
+        clear_secondary_launch_request();
+
+        eprintln!("banana-style-launcher: secondary launch -> gizlet run {target_id}");
+        let run_res = Command::new(gizlet_cli())
+            .args(["run", &target_id])
+            .status();
+        return_app = Some(target_id.clone());
+        match run_res {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                // Non-zero exit can also come from FN/signal quit; only show a toast on genuine errors.
+                if let Some(code) = s.code()
+                    && code != 0
+                    && code != 130
+                    && code != 143
+                {
+                    launch_error = Some(format!("Launch failed ({target_id}, exit {code})"));
+                }
+            }
+            Err(e) => {
+                launch_error = Some(format!("Cannot run {target_id}: {e}"));
+            }
+        }
+    }
 }
 
 fn cleanup(
@@ -490,8 +668,13 @@ fn capture_multi_sizes(
     std::fs::create_dir_all(dir)?;
     app.saved.favorites.insert("io.gizlet.overeaten".into());
     app.saved.favorites.insert("io.gizlet.rustcraft".into());
-    app.shelves =
-        banana_style_launcher::state::build_shelves(&app.apps, &app.saved.favorites, false);
+    app.shelves = banana_style_launcher::state::build_shelves(
+        &app.apps,
+        &app.saved.favorites,
+        app.saved.sort_mode,
+        app.lang(),
+        false,
+    );
     let games_idx = app
         .shelves
         .iter()
@@ -514,14 +697,18 @@ fn capture_multi_sizes(
     for (tag, w, h) in sizes {
         let rt = unsafe { rl::LoadRenderTexture(w, h) };
         app.grid_cols = grid_cols_for_size(w, h);
-        for (sname, scr) in [
-            ("home", Screen::Home),
-            ("library", Screen::Library),
-            ("tools", Screen::Tools),
-            ("about", Screen::AboutBanana),
-            ("setup", Screen::SetupGuide),
+        app.lib_grid_cols = lib_grid_cols_for_size(w, h);
+        for (sname, scr, view) in [
+            ("home", Screen::Home, LibraryView::Carousel),
+            ("library", Screen::Library, LibraryView::Carousel),
+            ("grid", Screen::Library, LibraryView::Grid),
+            ("store", Screen::StorePicks, LibraryView::Carousel),
+            ("tools", Screen::Tools, LibraryView::Carousel),
+            ("about", Screen::AboutBanana, LibraryView::Carousel),
+            ("setup", Screen::SetupGuide, LibraryView::Carousel),
         ] {
             app.screen = scr;
+            app.saved.library_view = view;
             app.modal = Modal::None;
             // Warm glyphs on pass 1, then capture exact clean pass 2 into the RenderTexture2D.
             for _ in 0..2 {
@@ -548,9 +735,15 @@ fn capture_store_screenshots(
     app.saved.favorites.insert("io.gizlet.overeaten".into());
     app.saved.favorites.insert("io.gizlet.rustcraft".into());
     app.saved.favorites.insert("io.gizlet.little-prince".into());
-    app.shelves =
-        banana_style_launcher::state::build_shelves(&app.apps, &app.saved.favorites, false);
+    app.shelves = banana_style_launcher::state::build_shelves(
+        &app.apps,
+        &app.saved.favorites,
+        app.saved.sort_mode,
+        app.lang(),
+        false,
+    );
     app.grid_cols = grid_cols_for_size(w, h);
+    app.lib_grid_cols = lib_grid_cols_for_size(w, h);
 
     let snap = |app: &LauncherApp,
                 renderer: &mut Renderer,
@@ -618,6 +811,25 @@ fn capture_store_screenshots(
     app.about_tab = 0;
     app.about_qr_github = false;
     snap(app, renderer, "07-about-bananaos.png")?;
+
+    // 8. Library Grid View (All Library in 3-column BananaOS pixel card grid)
+    let all_idx = app
+        .shelves
+        .iter()
+        .position(|s| s.kind == ShelfKind::AllApps)
+        .unwrap_or(games_idx);
+    app.saved.theme = ThemeMode::Dark;
+    app.saved.accent = AccentId::Yellow;
+    app.saved.library_view = LibraryView::Grid;
+    app.shelf_idx = all_idx;
+    app.shelf_scroll_from = all_idx as f32;
+    app.shelf_scroll_t = 1.0;
+    app.screen = Screen::Library;
+    app.lib_idx = 0;
+    app.lib_scroll_from = 0.0;
+    app.lib_scroll_t = 1.0;
+    snap(app, renderer, "08-library-grid.png")?;
+    app.saved.library_view = LibraryView::Carousel;
 
     Ok(())
 }

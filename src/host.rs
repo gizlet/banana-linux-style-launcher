@@ -7,12 +7,80 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Lines, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ENV_SOCK: &str = "GIZLET_HOST_SOCK";
+pub const SELF_APP_ID: &str = "io.gizlet.banana-style-launcher";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Returns the `gizlet` CLI executable name (`GIZLET_CLI` override for tests, else `"gizlet"`).
+pub fn gizlet_cli() -> String {
+    std::env::var("GIZLET_CLI")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "gizlet".into())
+}
+
+/// True when running under Gizlet OS's app broker (`GIZLET_BROKER`), launched as an installed
+/// Gizlet OS app (`GIZLET_APP_ID` / `/run/gizlet/bin/gizlet`), or with an explicit `GIZLET_CLI`.
+pub fn broker_env_present() -> bool {
+    std::env::var_os("GIZLET_BROKER").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GIZLET_CLI").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GIZLET_APP_ID").is_some_and(|v| !v.is_empty())
+        || Path::new("/run/gizlet/bin/gizlet").is_file()
+}
+
+/// Path where the secondary-launch UI writes the requested `<app_id>` before exiting so the
+/// lightweight parent supervisor can release KMS/DRM completely and run `gizlet run <app_id>`.
+pub fn secondary_request_path() -> Option<PathBuf> {
+    if let Some(save) = std::env::var_os("GIZLET_SAVE_DIR").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(save).join("secondary-launch.txt"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("banana-style-launcher")
+                .join("secondary-launch.txt"),
+        );
+    }
+    std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("banana-style-launcher")
+            .join("secondary-launch.txt")
+    })
+}
+
+pub fn write_secondary_launch_request(app_id: &str) -> io::Result<()> {
+    let path = secondary_request_path()
+        .ok_or_else(|| io::Error::other("no writable save directory for launch handoff"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, format!("{app_id}\n"))?;
+    std::fs::rename(&tmp, &path)
+}
+
+pub fn read_secondary_launch_request() -> Option<String> {
+    let path = secondary_request_path()?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let id = raw.lines().next()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+pub fn clear_secondary_launch_request() {
+    if let Some(path) = secondary_request_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostError {
@@ -52,6 +120,7 @@ pub enum RunMode {
     Launcher,
     Preview,
     App,
+    Secondary,
     Setup,
 }
 
@@ -60,6 +129,7 @@ impl RunMode {
         match s {
             "launcher" => Self::Launcher,
             "preview" => Self::Preview,
+            "secondary" => Self::Secondary,
             "setup" => Self::Setup,
             _ => Self::App,
         }
@@ -70,6 +140,7 @@ impl RunMode {
             Self::Launcher => "launcher",
             Self::Preview => "preview",
             Self::App => "app",
+            Self::Secondary => "secondary",
             Self::Setup => "setup",
         }
     }
@@ -916,9 +987,436 @@ impl StandaloneHost {
     }
 }
 
+/// Secondary-launch backend using Gizlet OS's always-available app broker (`gizlet list`,
+/// `gizlet run <ID>`, `gizlet store updates|install|upgrade`), enriched with each package's
+/// public read-only `manifest.json` / `icon.png` and Linux sysfs battery/network/backlight status.
+///
+/// Works immediately when the user opens Banana Style Launcher directly from the built-in
+/// Launcher or Store (pressing A) without needing to set it as the system home launcher first.
+pub struct BrokerHost {
+    pub hello: Hello,
+    apps: Vec<AppInfo>,
+    status: DeviceStatus,
+}
+
+impl BrokerHost {
+    pub fn connect(return_app_id: Option<String>) -> io::Result<Self> {
+        let apps = load_broker_apps()?;
+        let env_lang = std::env::var("GIZLET_LANG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "en".into());
+        let env_swap = std::env::var("GIZLET_SWAP_AB").as_deref() == Ok("1");
+        let capabilities: BTreeSet<String> = ["apps.read", "apps.launch", "status.read"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let return_context = return_app_id
+            .filter(|s| !s.is_empty())
+            .map(|app_id| ReturnContext {
+                reason: "app_exit".into(),
+                app_id,
+                duration_secs: 0,
+                exit_code: 0,
+                backgrounded: false,
+            });
+        let hello = Hello {
+            version: 1,
+            mode: RunMode::Secondary,
+            kids_mode: false,
+            capabilities,
+            profile: Profile {
+                id: "default".into(),
+                name: "Player".into(),
+                language: env_lang,
+                theme: "dark".into(),
+                swap_ab: env_swap,
+                clock_24h: true,
+                battery_percent: true,
+                ui_sounds: true,
+            },
+            return_context,
+        };
+        let status = read_sysfs_status();
+        Ok(Self {
+            hello,
+            apps,
+            status,
+        })
+    }
+
+    pub fn refresh_apps(&mut self) -> Result<Vec<AppInfo>, HostError> {
+        let fresh = load_broker_apps().map_err(|e| HostError {
+            code: "io_error".into(),
+            message: e.to_string(),
+            permission: None,
+        })?;
+        self.apps = fresh.clone();
+        Ok(fresh)
+    }
+
+    pub fn refresh_status(&mut self) -> DeviceStatus {
+        self.status = read_sysfs_status();
+        self.status.clone()
+    }
+
+    #[cfg(test)]
+    pub fn mock_for_test(apps: Vec<AppInfo>, return_app_id: Option<String>) -> Self {
+        let capabilities: BTreeSet<String> = ["apps.read", "apps.launch", "status.read"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let return_context = return_app_id.map(|app_id| ReturnContext {
+            reason: "app_exit".into(),
+            app_id,
+            duration_secs: 0,
+            exit_code: 0,
+            backgrounded: false,
+        });
+        Self {
+            hello: Hello {
+                version: 1,
+                mode: RunMode::Secondary,
+                kids_mode: false,
+                capabilities,
+                profile: Profile {
+                    id: "default".into(),
+                    name: "Player".into(),
+                    language: "zh-CN".into(),
+                    theme: "dark".into(),
+                    swap_ab: false,
+                    clock_24h: true,
+                    battery_percent: true,
+                    ui_sounds: true,
+                },
+                return_context,
+            },
+            apps,
+            status: DeviceStatus::default(),
+        }
+    }
+}
+
+/// Queries `gizlet list` via the app broker and enriches each returned app ID with its
+/// public read-only `manifest.json` metadata and `icon_path`.
+pub fn load_broker_apps() -> io::Result<Vec<AppInfo>> {
+    let out = Command::new(gizlet_cli()).arg("list").output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(io::Error::other(if stderr.is_empty() {
+            format!("gizlet list exited with {}", out.status)
+        } else {
+            stderr
+        }));
+    }
+    let self_id = std::env::var("GIZLET_APP_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| SELF_APP_ID.into());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_gizlet_list(&stdout);
+    let roots = candidate_package_roots();
+    let mut apps = Vec::with_capacity(parsed.len());
+    for (id, version, fallback_name) in parsed {
+        let is_self = id == self_id || id == SELF_APP_ID;
+        apps.push(enrich_app_from_roots(
+            id,
+            version,
+            fallback_name,
+            is_self,
+            &roots,
+        ));
+    }
+    Ok(apps)
+}
+
+/// Parses `gizlet list` lines (`<id>\t<version>\t<name>`).
+pub fn parse_gizlet_list(output: &str) -> Vec<(String, String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let mut parts = line.splitn(3, '\t');
+            let id = parts.next()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let version = parts.next().unwrap_or_default().trim();
+            let name = parts.next().unwrap_or(id).trim();
+            Some((
+                id.to_string(),
+                version.to_string(),
+                if name.is_empty() {
+                    id.to_string()
+                } else {
+                    name.to_string()
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Queries `gizlet store updates` (allowed through `GIZLET_BROKER` without root) and returns
+/// the set of installed app IDs that have a newer Store version available.
+pub fn fetch_store_updates() -> Result<BTreeSet<String>, String> {
+    let out = Command::new(gizlet_cli())
+        .args(["store", "updates"])
+        .output()
+        .map_err(|e| format!("gizlet store updates: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("gizlet store updates exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(parse_store_updates(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Parses `gizlet store updates` lines (`<id>\t<old> -> <new>\t<name>...`).
+pub fn parse_store_updates(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let mut parts = line.split('\t');
+            let id = parts.next()?.trim();
+            let diff = parts.next()?.trim();
+            if !id.is_empty() && diff.contains("->") {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn candidate_package_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("GIZLET_APPS_DIR").filter(|p| !p.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(app_dir) = std::env::var_os("GIZLET_APP_DIR").filter(|p| !p.is_empty())
+        && let Some(parent) = Path::new(&app_dir).parent()
+    {
+        roots.push(parent.to_path_buf());
+    }
+    for std_root in [
+        "/media/tf1/apps",
+        "/var/lib/gizlet/device/packages/apps",
+        "/data/device/packages/apps",
+    ] {
+        let p = PathBuf::from(std_root);
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
+fn enrich_app_from_roots(
+    id: String,
+    version: String,
+    fallback_name: String,
+    is_self: bool,
+    roots: &[PathBuf],
+) -> AppInfo {
+    for root in roots {
+        let dir = root.join(&id);
+        let manifest_path = dir.join("manifest.json");
+        let Ok(bytes) = std::fs::read(&manifest_path) else {
+            continue;
+        };
+        let Ok(m) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let name = m["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&fallback_name)
+            .to_string();
+        let localized_name = m["names"]["zh-CN"]
+            .as_str()
+            .or_else(|| m["names"]["zh"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let kind = m["kind"].as_str().unwrap_or("app").to_string();
+        let category = m["category"].as_str().unwrap_or("app").to_string();
+        let platform = m["platform"].as_str().unwrap_or("native").to_string();
+        let tags = m["tags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let background = m["background"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let color = m["color"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let icon_path = m["icon"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.contains(".."))
+            .map(|rel| dir.join(rel))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let fallback = dir.join("icon.png");
+                fallback.is_file().then_some(fallback)
+            })
+            .map(|p| p.to_string_lossy().into_owned());
+        let installed_at = std::fs::metadata(&manifest_path)
+            .ok()
+            .and_then(|md| md.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let ver = m["version"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or(version);
+        return AppInfo {
+            id,
+            kind,
+            name,
+            localized_name,
+            category,
+            platform,
+            tags,
+            version: ver,
+            icon_path,
+            color,
+            background,
+            running: false,
+            last_played_at: None,
+            installed_at,
+            has_update: false,
+            is_self,
+        };
+    }
+
+    AppInfo {
+        id,
+        kind: "app".into(),
+        name: fallback_name,
+        localized_name: None,
+        category: "app".into(),
+        platform: "native".into(),
+        tags: Vec::new(),
+        version,
+        icon_path: None,
+        color: None,
+        background: Vec::new(),
+        running: false,
+        last_played_at: None,
+        installed_at: None,
+        has_update: false,
+        is_self,
+    }
+}
+
+/// Reads standard Linux world-readable sysfs metrics so battery, network, and brightness
+/// stay accurate in Secondary Mode even without `GIZLET_HOST_SOCK`.
+pub fn read_sysfs_status() -> DeviceStatus {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut status = DeviceStatus::default();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let kind = std::fs::read_to_string(p.join("type"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if kind == "usb" || kind == "mains" {
+                    continue;
+                }
+                if let Ok(cap_raw) = std::fs::read_to_string(p.join("capacity"))
+                    && let Ok(cap) = cap_raw.trim().parse::<u8>()
+                {
+                    status.battery_percent = Some(cap.min(100));
+                    let st = std::fs::read_to_string(p.join("status"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    status.battery_charging = st == "charging" || st == "full";
+                    break;
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "lo" {
+                    continue;
+                }
+                let p = entry.path();
+                let state = std::fs::read_to_string(p.join("operstate"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let carrier = std::fs::read_to_string(p.join("carrier"))
+                    .unwrap_or_default()
+                    .trim()
+                    == "1";
+                if state == "up" || carrier {
+                    status.network_online = true;
+                    let kind = if p.join("wireless").is_dir() || p.join("phy80211").exists() {
+                        "wifi"
+                    } else if name.starts_with("usb") || name.starts_with("rndis") {
+                        "usb"
+                    } else {
+                        "ethernet"
+                    };
+                    status.network_kind = Some(kind.into());
+                    if kind == "wifi" {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let cur = std::fs::read_to_string(p.join("brightness"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                let max = std::fs::read_to_string(p.join("max_brightness"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&m| m > 0);
+                if let (Some(c), Some(m)) = (cur, max) {
+                    status.brightness = ((c * 100) / m).clamp(5, 100) as u8;
+                    break;
+                }
+            }
+        }
+    }
+    status
+}
+
 /// Unified host proxy facade used by the entire launcher.
 pub enum HostClient {
     Socket(Box<SocketHost>),
+    Broker(Box<BrokerHost>),
     Standalone(Box<StandaloneHost>),
     Unconnected {
         hello: Box<Hello>,
@@ -930,6 +1428,10 @@ impl HostClient {
     pub fn from_env() -> Option<io::Result<Self>> {
         let path = std::env::var_os(ENV_SOCK).filter(|p| !p.is_empty())?;
         Some(SocketHost::connect(Path::new(&path)).map(|h| Self::Socket(Box::new(h))))
+    }
+
+    pub fn from_broker(return_app_id: Option<String>) -> io::Result<Self> {
+        BrokerHost::connect(return_app_id).map(|b| Self::Broker(Box::new(b)))
     }
 
     pub fn standalone(lang: &str) -> Self {
@@ -947,8 +1449,19 @@ impl HostClient {
         matches!(self, Self::Standalone(_))
     }
 
+    pub fn is_secondary(&self) -> bool {
+        matches!(self, Self::Broker(_))
+    }
+
     pub fn is_unconnected(&self) -> bool {
         matches!(self, Self::Unconnected { .. })
+    }
+
+    pub fn refresh_broker_status(&mut self) -> Option<DeviceStatus> {
+        match self {
+            Self::Broker(b) => Some(b.refresh_status()),
+            _ => None,
+        }
     }
 
     pub fn unconnected_reason(&self) -> Option<&str> {
@@ -961,6 +1474,7 @@ impl HostClient {
     pub fn hello(&self) -> &Hello {
         match self {
             Self::Socket(h) => &h.hello,
+            Self::Broker(b) => &b.hello,
             Self::Standalone(s) => &s.hello,
             Self::Unconnected { hello, .. } => hello,
         }
@@ -981,7 +1495,7 @@ impl HostClient {
     pub fn events(&mut self) -> Vec<HostEvent> {
         match self {
             Self::Socket(h) => h.events(),
-            Self::Standalone(_) | Self::Unconnected { .. } => Vec::new(),
+            Self::Broker(_) | Self::Standalone(_) | Self::Unconnected { .. } => Vec::new(),
         }
     }
 
@@ -1001,6 +1515,13 @@ impl HostClient {
                     .map(|arr| arr.iter().filter_map(AppInfo::parse).collect())
                     .unwrap_or_default())
             }
+            Self::Broker(b) => Ok(b
+                .apps
+                .iter()
+                .filter(|a| include_services || !a.is_service())
+                .filter(|a| include_self || !a.is_self)
+                .cloned()
+                .collect()),
             Self::Standalone(s) => Ok(s
                 .apps
                 .iter()
@@ -1012,12 +1533,25 @@ impl HostClient {
         }
     }
 
+    /// Refreshes the installed app list from the underlying backend (`apps.list` or `gizlet list`).
+    pub fn apps_refresh(
+        &mut self,
+        include_services: bool,
+        include_self: bool,
+    ) -> Result<Vec<AppInfo>, HostError> {
+        if let Self::Broker(b) = self {
+            b.refresh_apps()?;
+        }
+        self.apps_list(include_services, include_self)
+    }
+
     pub fn apps_launch(&mut self, id: &str, args: &[String]) -> Result<bool, HostError> {
         match self {
             Self::Socket(h) => {
                 let res = h.call("apps.launch", json!({ "id": id, "args": args }))?;
                 Ok(must_exit(&res))
             }
+            Self::Broker(_) => Ok(true),
             Self::Standalone(_) => Ok(false),
             Self::Unconnected { .. } => Err(HostError::denied("apps.launch")),
         }
@@ -1029,6 +1563,7 @@ impl HostClient {
                 let res = h.call("apps.resume", json!({ "id": id }))?;
                 Ok(must_exit(&res))
             }
+            Self::Broker(_) => Ok(true),
             Self::Standalone(_) => Ok(false),
             Self::Unconnected { .. } => Err(HostError::denied("apps.launch")),
         }
@@ -1039,6 +1574,7 @@ impl HostClient {
             Self::Socket(h) => h
                 .call("status.get", json!({}))
                 .map(|v| DeviceStatus::parse(&v)),
+            Self::Broker(b) => Ok(b.status.clone()),
             Self::Standalone(s) => Ok(s.status.clone()),
             Self::Unconnected { .. } => Err(HostError::denied("status.read")),
         }
@@ -1049,6 +1585,7 @@ impl HostClient {
             Self::Socket(h) => h
                 .call("downloads.list", json!({}))
                 .map(|v| DownloadJob::parse_list(&v)),
+            Self::Broker(_) => Ok(Vec::new()),
             Self::Standalone(s) => Ok(s.downloads.clone()),
             Self::Unconnected { .. } => Err(HostError::denied("status.read")),
         }
@@ -1060,6 +1597,7 @@ impl HostClient {
                 let res = h.call("system.open", json!({ "target": target }))?;
                 Ok(must_exit(&res))
             }
+            Self::Broker(_) => Err(HostError::denied("system.open")),
             Self::Standalone(_) => Ok(false),
             Self::Unconnected { .. } => Err(HostError::denied("system.open")),
         }
@@ -1076,7 +1614,7 @@ impl HostClient {
                 s.status.volume = p;
                 Ok(p)
             }
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1090,7 +1628,7 @@ impl HostClient {
                 s.status.muted = muted;
                 Ok(muted)
             }
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1105,7 +1643,7 @@ impl HostClient {
                 s.status.brightness = p;
                 Ok(p)
             }
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1125,7 +1663,7 @@ impl HostClient {
                 }
                 Ok(())
             }
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1142,7 +1680,7 @@ impl HostClient {
                 }
                 Ok(p)
             }
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1156,7 +1694,7 @@ impl HostClient {
                 s.downloads.retain(|j| j.id != id);
                 Ok(())
             }
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1167,7 +1705,7 @@ impl HostClient {
                 Ok(())
             }
             Self::Standalone(_) => Ok(()),
-            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1199,7 +1737,7 @@ impl HostClient {
                 total_bytes: 63_864_569_856,
                 free_bytes: 41_231_686_041,
             }]),
-            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1260,7 +1798,7 @@ impl HostClient {
                     }])
                 }
             }
-            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1274,7 +1812,7 @@ impl HostClient {
                 Ok(())
             }
             Self::Standalone(_) => Ok(()),
-            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1288,7 +1826,7 @@ impl HostClient {
                 Ok(())
             }
             Self::Standalone(_) => Ok(()),
-            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1333,7 +1871,7 @@ impl HostClient {
                     files: 6,
                 },
             ]),
-            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1346,7 +1884,7 @@ impl HostClient {
             Self::Standalone(_) => {
                 Ok(json!({ "path": dest_in_home, "bytes": 1_245_184, "files": 12 }))
             }
-            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1357,7 +1895,7 @@ impl HostClient {
                 json!({ "app_id": app_id, "src_in_home": src_in_home }),
             ),
             Self::Standalone(_) => Ok(json!({ "restored_files": 12, "restored_bytes": 1_245_184 })),
-            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1368,7 +1906,7 @@ impl HostClient {
                 Ok(res["cleared_bytes"].as_u64().unwrap_or(0))
             }
             Self::Standalone(_) => Ok(1_245_184),
-            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1410,7 +1948,7 @@ impl HostClient {
                     ("io.gizlet.runtime-ppsspp".into(), 24_800_000),
                 ],
             }),
-            Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
         }
     }
 
@@ -1429,7 +1967,7 @@ impl HostClient {
                 h.call("packages.install_local", params)
             }
             Self::Standalone(_) => Ok(json!({ "id": "dev.example.homebrew", "version": "1.0.0" })),
-            Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
         }
     }
 
@@ -1451,7 +1989,7 @@ impl HostClient {
                 s.apps.retain(|a| a.id != id);
                 Ok(Vec::new())
             }
-            Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
+            Self::Broker(_) | Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
         }
     }
 }
@@ -1548,5 +2086,48 @@ mod tests {
         assert!(client.apps_launch("io.gizlet.overeaten", &[]).unwrap());
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_gizlet_list_and_store_updates_and_enriches_manifest() {
+        let parsed = parse_gizlet_list(
+            "io.gizlet.overeaten\t1.4.0\tOvereaten\n\nio.gizlet.live\t0.9.1\tLive\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "io.gizlet.overeaten");
+        assert_eq!(parsed[0].1, "1.4.0");
+        assert_eq!(parsed[0].2, "Overeaten");
+
+        let updates = parse_store_updates(
+            "io.gizlet.rustcraft\t0.9.1 -> 0.9.2\tRustcraft\nio.gizlet.live\t0.9.0 -> 0.9.1\tLive\tstable\n",
+        );
+        assert!(updates.contains("io.gizlet.rustcraft"));
+        assert!(updates.contains("io.gizlet.live"));
+        assert_eq!(updates.len(), 2);
+
+        let tmp = std::env::temp_dir().join(format!("banana-enrich-test-{}", std::process::id()));
+        let pkg = tmp.join("io.gizlet.overeaten");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("manifest.json"),
+            r##"{"schema":3,"id":"io.gizlet.overeaten","name":"Overeaten","names":{"zh-CN":"吃吃吃"},"version":"1.4.0","category":"game","platform":"native","color":"#c8553d","icon":"icon.png"}"##,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("icon.png"), b"png").unwrap();
+
+        let app = enrich_app_from_roots(
+            "io.gizlet.overeaten".into(),
+            "1.4.0".into(),
+            "Overeaten".into(),
+            false,
+            std::slice::from_ref(&tmp),
+        );
+        assert_eq!(app.localized_name.as_deref(), Some("吃吃吃"));
+        assert_eq!(app.category, "game");
+        assert_eq!(app.platform, "native");
+        assert_eq!(app.color.as_deref(), Some("#c8553d"));
+        assert!(app.icon_path.as_deref().unwrap().ends_with("icon.png"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

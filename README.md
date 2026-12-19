@@ -8,61 +8,60 @@
   <img src="store/cover.png" alt="Banana Style Launcher Cover" width="760" />
 </p>
 
-A comprehensive, full-featured **custom home-screen launcher example** for [Gizlet OS](https://github.com/gizlet/os) (requires **Gizlet OS v0.19.0+**), styled after [BananaOS (BananaLinux)](https://bananaos-cfw.dev).
+A full-featured **BananaOS-inspired pixel-art launcher** for [Gizlet OS](https://github.com/gizlet/os), styled after [BananaOS (BananaLinux)](https://bananaos-cfw.dev).
 
-Built in Rust + `raylib-sys` 6 + `gizlet-device-input`, it demonstrates every capability available to a `subcategories = ["launcher"]` Gizlet — all 8 host-proxy permissions, graceful Setup Guide when launched directly from Apps before permissions are enabled, session handoffs, `return_context` focus restoration, `preview` & `kids_mode` compliance, public Store API discovery, adaptive multi-screen rendering, Mali-G31 / Panfrost 60 FPS tuning, and background audio etiquette — wrapped in BananaOS's crisp pixel-art aesthetic.
+Built in Rust + `raylib-sys` 6 + `gizlet-device-input`, it works in **two seamless modes**:
+
+1. **Direct Secondary Launch (`二次启动`, instant out of the box)** — Press **A (Open)** directly from Gizlet OS's built-in Home or Store without setting it as your Home Screen first. Uses Gizlet OS's official app broker (`gizlet list`, `gizlet run <ID>`, `gizlet store updates|install|upgrade`, `gizlet network site`), enriches every installed app with its real `manifest.json` localized names and `icon.png`, reads Linux sysfs battery/network/backlight status, and uses a lightweight parent supervisor so launching any app gives it 100% of DRM/KMS/EGL, audio, and RAM before bringing Banana Style Launcher right back on exit.
+2. **Full Home Screen Replacement (`设为主屏启动器`, `GIZLET_HOST_SOCK`)** — Select **Set as home launcher** in App Details (Gizlet OS v0.19.0+) to unlock all 8 host-proxy permissions: flat session handoffs, `return_context` focus restoration, live `status.changed` / `downloads.changed` / `now_playing.changed` events, volume/brightness/sleep controls, External Files, Save Vault, Storage & Apps management, Preview mode, and Kids Mode.
 
 ## Screenshots
 
-| Dark Home | Library View | Light Theme |
-| --- | --- | --- |
-| ![Dark Home](store/screenshots/01-home-dark.png) | ![Library View](store/screenshots/02-library.png) | ![Light Theme](store/screenshots/03-home-light.png) |
+| Dark Home | Library Carousel | Library Grid View | Light Theme |
+| --- | --- | --- | --- |
+| ![Dark Home](store/screenshots/01-home-dark.png) | ![Library Carousel](store/screenshots/02-library.png) | ![Library Grid View](store/screenshots/08-library-grid.png) | ![Light Theme](store/screenshots/03-home-light.png) |
 
-| Device Tools Hub | START Quick Menu | A–Z Quick Filter |
-| --- | --- | --- |
-| ![Device Tools Hub](store/screenshots/04-tools-hub.png) | ![START Quick Menu](store/screenshots/05-quick-menu.png) | ![A-Z Quick Filter](store/screenshots/06-search-filter.png) |
-
-<p align="center">
-  <img src="store/screenshots/07-about-bananaos.png" alt="About BananaOS & Credits" width="480" />
-</p>
+| Device Tools Hub | START Quick Menu | A–Z Quick Filter | About BananaOS |
+| --- | --- | --- | --- |
+| ![Device Tools Hub](store/screenshots/04-tools-hub.png) | ![START Quick Menu](store/screenshots/05-quick-menu.png) | ![A–Z Quick Filter](store/screenshots/06-search-filter.png) | ![About BananaOS](store/screenshots/07-about-bananaos.png) |
 
 ## Attribution & License Compliance
 
-This project is an independent Gizlet OS launcher example inspired by **BananaOS (BananaLinux)**:
+This project is an independent Gizlet OS launcher inspired by **BananaOS (BananaLinux)**:
 
 - Website: <https://bananaos-cfw.dev>
 - Repository: <https://github.com/Bananalinux/BananaLinux>
 
 Curated pixel fonts, sound effects, brand sprites, icons, and colour palettes from BananaLinux are included strictly under their original MIT, SIL OFL 1.1, and CC0 1.0 licenses (GPL and unlicensed icon packs are excluded). Full attribution and scannable QR links to BananaOS are presented on first launch and anytime from the **About BananaOS** screen. See [THIRD_PARTY.md](THIRD_PARTY.md), [ASSETS.md](ASSETS.md), and `licenses/`.
 
-## Capabilities Demonstrated
+## Capabilities
 
-| Permission / Interface | Where it is used |
+| Capability / Permission | How It Works |
 | --- | --- |
-| `apps.read` | Home shelves (Favorites, Recent, Games, Apps, dynamic Platforms, Services), Library view, A–Z Search |
-| `apps.launch` | Launch apps (`apps.launch`), resume background audio apps (`apps.resume`), return focus via `return_context.app_id` |
-| `status.read` | Live status bar (Wi-Fi, battery %, charging, volume, downloads badge, music note) + live events (`status.changed`, `downloads.changed`, `now_playing.changed`) |
-| `system.open` | BananaOS 6-card System Settings hub, Store / Search / Updates / Detail, App & Service Details, Profiles, Power, System Home |
+| Direct Secondary Launch (`GIZLET_BROKER`) | Lists real installed apps via `gizlet list`, enriches localized names & real icons from read-only package folders, checks `gizlet store updates`, installs/upgrades via `gizlet store install/upgrade`, and launches apps cleanly via parent supervisor + `gizlet run <ID>` |
+| `apps.read` | Smart non-empty shelves (All Library, Favorites, Recent, Games, Apps, dynamic Platforms, Services), Carousel & Grid views (`L2`), Recent/Name/Installed sorting (`R2`), scoped A–Z Search |
+| `apps.launch` | Flat session handoff (`apps.launch`), background audio resume (`apps.resume`), and `return_context.app_id` focus restoration |
+| `status.read` | Live status bar (Wi-Fi, battery %, charging, volume, downloads badge, music note) + live events (`status.changed`, `downloads.changed`, `now_playing.changed`) or sysfs polling in Secondary Mode |
+| `system.open` | BananaOS 6-card System Settings hub, Store / Updates / Detail, App & Service Details, Profiles, Power, System Home |
 | `device.control` | START Quick Menu (volume, mute, brightness, sleep), Now Playing media controls, cancel Store downloads |
 | `fs.external` | Device Tools → External Files (browse TF2/USB volumes, create folder, delete, install `.gzl`) |
 | `saves.manage` | Device Tools → Save Vault & App Options (`saves.list`, zip export to `/home/backups/`, import, clear) |
 | `packages.manage` | Device Tools → Storage & Apps (`packages.storage`, `packages.install_local`, `packages.uninstall`) |
-| Public Store API | Live Store Picks shelf via `gizlet network site` + `curl` (no permission required) |
+| 4-Tab Gizlet Store Browser | Live catalog via `gizlet network site` + `curl` with All / Games / Apps / Updates tabs and one-button open/install/update |
 | `/run/gizlet/app.sock` | Background audio etiquette (`other-audio on/off`) with BananaOS pixel WAV SFX |
 
 ## Display Adaptation & Handheld Performance
 
-- **Multi-Aspect Adaptive Layout**: Opens at native panel resolution on Gizlet OS (`InitWindow(0, 0, ...)`) and dynamically reads `GetScreenWidth()` / `GetScreenHeight()` every frame — adapting seamlessly across **640×480** (R36S), **720×720** (square), **1024×768** (R36MAX2), **1280×720** (16:9 widescreen with 7-slot carousel), and **480×640** (portrait with 3-slot carousel and 2×3 card hubs).
+- **Multi-Aspect Adaptive Layout**: Opens at native panel resolution on Gizlet OS (`InitWindow(0, 0, ...)`) and dynamically reads `GetScreenWidth()` / `GetScreenHeight()` every frame — adapting seamlessly across **640×480** (R36S), **720×720** (square), **1024×768** (R36MAX2), **1280×720** (16:9 widescreen with 7-slot carousel & 4-column grid), and **480×640** (portrait with 3-slot carousel & 2-column grid).
 - **Mali-G31 / Panfrost 60 FPS Tuning**:
   - Allocates a 48-buffer rotating `rlLoadRenderBatch(48, 1024)` on KMS so mid-frame texture/font flushes avoid Panfrost VBO synchronization stalls.
   - Loads pixel fonts once into memory (`LoadFontFromMemory`) and pre-seeds all installed app names before building the CJK atlas once at boot (zero mid-frame SquashFS re-reads).
   - Bakes the 4×4 dot-grid backdrop and QR codes into point-filtered GPU textures (1 draw call per frame).
   - Set `BANANA_PERF_LOG=1` to log per-120-frame p50/p95/max timings to stderr.
-- **Zero-Crash First Open**: Opening the app directly from **Apps** (before granting permissions or setting it as the home screen) enters an interactive **Setup Guide & Live Theme/Accent Preview** instead of exiting with an error.
 
 ## Local Development & Testing
 
-### 1. Run with `gizlet host mock` (recommended)
+### 1. Run with `gizlet host mock` (Home Launcher mode)
 
 Build `gizlet-cli` from [gizlet/os](https://github.com/gizlet/os) (`cargo build --release --bin gizlet-cli` in `launcher/`), then start the mock proxy:
 
@@ -78,7 +77,7 @@ GIZLET_HOST_SOCK=/tmp/gizlet-host.sock cargo run --locked --release
 GIZLET_HOST_SOCK=/tmp/gizlet-host.sock cargo run --locked --release -- --list
 ```
 
-Test edge cases directly with mock flags: `--mode preview`, `--kids`, `--grant apps.read,status.read`, `--decline`, `--lock-out`, or without `GIZLET_HOST_SOCK` to verify the Setup Guide.
+Test edge cases directly with mock flags: `--mode preview`, `--kids`, `--grant apps.read,status.read`, `--decline`, `--lock-out`, or test Secondary Mode with `GIZLET_CLI=/path/to/mock-gizlet GIZLET_APPS_DIR=/path/to/apps`.
 
 ### 2. Standalone Preview, Store Artwork & Multi-Resolution Checks
 
@@ -108,21 +107,17 @@ This outputs `dist/io.gizlet.banana-style-launcher-<version>-aarch64-unknown-lin
 
 ## Target Platforms (Why No Web Package)
 
-Banana Style Launcher targets **Gizlet OS (`aarch64-unknown-linux-gnu`)** exclusively. Because a custom home-screen launcher communicates with Gizlet OS's root host proxy over the local Unix socket `GIZLET_HOST_SOCK`, listens on `/run/gizlet/app.sock` for background audio, and hands display ownership to native applications and system pages, it cannot run inside a browser (`wasm32-unknown-emscripten` is not applicable). On macOS and Linux desktops, run it against `gizlet host mock` or with `--demo`.
+Banana Style Launcher targets **Gizlet OS (`aarch64-unknown-linux-gnu`)** exclusively. As a native handheld launcher communicating with Gizlet OS's app broker (`GIZLET_BROKER`), host proxy (`GIZLET_HOST_SOCK`), `/run/gizlet/app.sock`, and native KMS/DRM display handoff, it cannot run inside a browser (`wasm32-unknown-emscripten` is not applicable). On macOS and Linux desktops, run it against `gizlet host mock` or with `--demo`.
 
 ## Controls
 
 | Button | Action |
 | --- | --- |
-| D-Pad / Left Stick / L1 / R1 | Move shelves, apps, tabs, accents, or menu rows (held directions auto-repeat) |
-| A | Open shelf, launch/resume app, confirm action |
-| B | Back / close overlay / exit Setup or Preview mode |
-| X | Home: resume Now Playing or quick launch · Library: App Options · Setup: About · About: switch QR |
-| Y | Home & Setup: toggle Dark / Light theme · Library: toggle Favorite |
-| SELECT | Open A–Z Quick Filter / Search |
-| START | Open Quick Menu & Controls |
-| Hold SELECT (1s on boot/return) / FN → Quit | Return to Gizlet OS built-in home screen |
-
-## License
-
-MIT — see [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).
+| D-Pad / Left Stick / L1 / R1 | Move shelves, apps, grid cards, tabs, accents, or menu rows (held directions auto-repeat) |
+| A | Open shelf, launch/resume app, install/update Store app, confirm action |
+| B | Back / close overlay / exit in Secondary or Preview mode |
+| X | Home: resume Now Playing or quick launch · Library: App Options · About: switch QR |
+| Y | Home: toggle Dark/Light theme · Library: toggle Favorite |
+| L2 / R2 | Library: toggle Carousel/Grid & cycle Sort · Store/Search: switch filter tab |
+| SELECT | Open A–Z quick filter & scoped search |
+| START | Open Quick Menu (View/Sort, Volume, Brightness, Theme, Accent, Language, Sounds, Device Tools, Home Setup Guide) |

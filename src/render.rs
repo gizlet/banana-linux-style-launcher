@@ -14,7 +14,8 @@ use crate::app::{
 use crate::host::{AppInfo, RunMode};
 use crate::i18n::{Lang, format_bytes, format_relative_time, platform_label};
 use crate::qr::QrMatrix;
-use crate::state::ShelfKind;
+use crate::state::{LibraryView, ShelfKind};
+use crate::store::StoreTab;
 use crate::theme::{Palette, Rgba, ThemeMode, ink_on, sub_ink_on};
 use raylib_sys as rl;
 use std::cell::RefCell;
@@ -57,6 +58,17 @@ pub fn find_assets_dir() -> PathBuf {
 /// Returns the responsive column count for 6-card hubs (Tools & System Settings).
 pub fn grid_cols_for_size(w: i32, h: i32) -> usize {
     if w < h { 2 } else { 3 }
+}
+
+/// Returns the responsive column count for Library Grid view across portrait, 4:3/1:1, and 16:9.
+pub fn lib_grid_cols_for_size(w: i32, h: i32) -> usize {
+    if w < h {
+        2
+    } else if (w as f32) >= (h as f32) * 1.45 {
+        4
+    } else {
+        3
+    }
 }
 
 /// Computes responsive scale factor and centered horizontal frame bounds for any window size.
@@ -756,8 +768,8 @@ impl Renderer {
         let hx = ix + ico_sz + (14.0 * s).round();
         let hw = iw - ico_sz - (14.0 * s).round();
         let heading = lang.t(
-            "Set as Your Gizlet OS Home Screen",
-            "设为质子 OS 默认主屏启动器",
+            "Set as Your Gizlet OS Home Launcher",
+            "设为质子 OS 开机主屏启动器",
         );
         self.draw_text(
             &self.fit(heading, hw, (18.0 * s).round()),
@@ -766,10 +778,17 @@ impl Renderer {
             (18.0 * s).round(),
             pal.ink,
         );
-        let sub = lang.t(
-            "Custom launchers need permissions from Gizlet OS before reading apps and status.",
-            "自定义启动器需要先在系统详情页授权，或设为默认主屏后才能读取应用与设备状态。",
-        );
+        let sub = if app.host.is_secondary() {
+            lang.t(
+                "You can already browse and launch apps directly. Set as Home Launcher for boot-at-startup, hardware controls, and file/save tools.",
+                "直接打开即可浏览与二次启动本机应用；若需开机自启、音量亮度、文件/存档与系统跳转，请按以下步骤设为开机主屏。",
+            )
+        } else {
+            lang.t(
+                "No Gizlet OS broker or host socket detected. On Gizlet OS, open App Details to grant permissions or set as Home Launcher.",
+                "未检测到质子 OS 代理或宿主连接。在质子 OS 上可通过应用详情页开启权限或设为主屏启动器。",
+            )
+        };
         self.draw_wrapped(
             sub,
             hx,
@@ -781,33 +800,33 @@ impl Renderer {
         );
         y += ico_sz + (14.0 * s).round();
 
-        // 3 clear numbered setup step cards
+        // 3 clear numbered setup step cards matching exact Gizlet OS UI wording
         let steps = [
             (
                 "1",
-                lang.t("Return to Built-in Launcher", "返回系统默认主屏"),
+                lang.t("Return to System Home", "返回系统桌面"),
                 lang.t(
-                    "Press B or A now to exit cleanly back to Gizlet OS.",
-                    "按 B 或 A 键退出本引导页，回到质子 OS 主页。",
+                    "Press B to return to Gizlet OS's built-in home screen.",
+                    "按 B 键退回质子 OS 系统桌面主页。",
                 ),
             ),
             (
                 "2",
                 lang.t("Open App Details (Press Y)", "打开应用详情（按 Y 键）"),
                 lang.t(
-                    "Highlight Banana Style Launcher in Apps and press Y.",
-                    "在「应用」中选中「香蕉像素启动器」，按 Y 打开详情页。",
+                    "Highlight Banana Style Launcher and press Y for Details.",
+                    "在主页选中「香蕉像素启动器」，按 Y 打开应用详情。",
                 ),
             ),
             (
                 "3",
                 lang.t(
                     "Choose Set as Home Launcher",
-                    "选择「设为默认主屏」或「试用预览」",
+                    "选择「设为主屏启动器」后退回主页",
                 ),
                 lang.t(
-                    "Select Set as home launcher (or Try it for read-only preview).",
-                    "选择「设为默认主屏」（或「试用」只读预览），即可进入完整启动器。",
+                    "Select Set as home launcher (or Try it), then press B to Home.",
+                    "滚动到「主屏启动器」点「设为主屏启动器」（或「试用（只读）」），再按 B 回主页即生效。",
                 ),
             ),
         ];
@@ -936,6 +955,11 @@ impl Renderer {
             ThemeMode::Dark => lang.t("Light", "浅色"),
             ThemeMode::Light => lang.t("Dark", "暗色"),
         };
+        let back_lbl = if app.host.is_unconnected() {
+            lang.t("Exit", "返回系统")
+        } else {
+            lang.t("Back", "返回主屏")
+        };
         self.draw_keycap_footer(
             pal,
             left_x,
@@ -943,7 +967,7 @@ impl Renderer {
             w,
             s,
             &[
-                ("B", lang.t("Exit", "返回系统"), false),
+                ("B", back_lbl, false),
                 ("Y", theme_hint, false),
                 ("L/R", lang.t("Accent", "强调色"), false),
                 ("X", lang.t("About", "关于"), false),
@@ -1001,6 +1025,46 @@ impl Renderer {
             icon_y + icon_box * 0.16,
             icon_box * 0.68,
         );
+
+        // Live preview thumbnails of real installed apps flanking the shelf emblem when room allows
+        if shelf.is_library_shelf() && !shelf.app_indices.is_empty() && hero_w >= 460.0 * s {
+            let thumb_sz = (40.0 * s).round();
+            let thumb_gap = (8.0 * s).round();
+            let thumb_y = icon_y + (icon_box - thumb_sz) * 0.5;
+            let flank_clearance = (hero_w * 0.22).clamp(84.0 * s, 128.0 * s) + (38.0 * s).round();
+            let left_avail = (cx - flank_clearance) - (hero_x + (14.0 * s).round());
+            let per_side = if left_avail >= thumb_sz * 2.0 + thumb_gap {
+                2usize
+            } else if left_avail >= thumb_sz {
+                1usize
+            } else {
+                0usize
+            };
+            if per_side > 0 {
+                let mut left_slots = Vec::new();
+                let mut right_slots = Vec::new();
+                for (k, &app_i) in shelf.app_indices.iter().take(per_side * 2).enumerate() {
+                    if k % 2 == 0 {
+                        left_slots.push(app_i);
+                    } else {
+                        right_slots.push(app_i);
+                    }
+                }
+                for (i, &app_i) in left_slots.iter().enumerate() {
+                    let tx =
+                        cx - flank_clearance - (i as f32 + 1.0) * thumb_sz - i as f32 * thumb_gap;
+                    if tx >= hero_x + (12.0 * s).round() {
+                        self.draw_app_thumb(&app.apps[app_i], tx, thumb_y, thumb_sz, pal, s);
+                    }
+                }
+                for (i, &app_i) in right_slots.iter().enumerate() {
+                    let tx = cx + flank_clearance + i as f32 * (thumb_sz + thumb_gap);
+                    if tx + thumb_sz <= hero_x + hero_w - (12.0 * s).round() {
+                        self.draw_app_thumb(&app.apps[app_i], tx, thumb_y, thumb_sz, pal, s);
+                    }
+                }
+            }
+        }
 
         // Stats row (3 columns just like BananaOS's GAMES / PLAYED / TIME)
         let stats_y = icon_y + icon_box + (8.0 * s).round();
@@ -1275,7 +1339,10 @@ impl Renderer {
             ThemeMode::Dark => lang.t("Light", "浅色"),
             ThemeMode::Light => lang.t("Dark", "暗色"),
         };
-        if matches!(app.host.mode(), RunMode::Preview | RunMode::App) {
+        if matches!(
+            app.host.mode(),
+            RunMode::Preview | RunMode::App | RunMode::Secondary
+        ) {
             self.draw_keycap_footer(
                 pal,
                 hero_x,
@@ -1308,6 +1375,243 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_library(
+        &self,
+        app: &LauncherApp,
+        pal: &Palette,
+        left_x: f32,
+        w: f32,
+        top_y: f32,
+        avail_h: f32,
+        s: f32,
+    ) {
+        if app.saved.library_view == LibraryView::Grid {
+            self.draw_library_grid(app, pal, left_x, w, top_y, avail_h, s);
+            return;
+        }
+        self.draw_library_carousel(app, pal, left_x, w, top_y, avail_h, s);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_library_grid(
+        &self,
+        app: &LauncherApp,
+        pal: &Palette,
+        left_x: f32,
+        w: f32,
+        top_y: f32,
+        avail_h: f32,
+        s: f32,
+    ) {
+        let lang = app.lang();
+        let footer_h = (36.0 * s).round();
+        let prog_h = (16.0 * s).round();
+        let hdr_h = (32.0 * s).round();
+
+        let Some(shelf) = app.current_shelf() else {
+            return;
+        };
+        let count = shelf.app_indices.len();
+        let is_fav = app
+            .current_lib_app()
+            .is_some_and(|(_, a)| app.saved.favorites.contains(&a.id));
+
+        // Top shelf bar with view/sort pills
+        draw_pixel_box(
+            left_x,
+            top_y,
+            w,
+            hdr_h,
+            pal.panel_body,
+            pal.edge,
+            pal.panel_band,
+            pal.shade,
+            (1.5 * s).max(1.0),
+            true,
+        );
+        let title_str = format!("{}  ({})", shelf.title(lang), count);
+        let right_hint = format!(
+            "L2 {}  |  R2 {}",
+            lang.t("Carousel", "切轮播"),
+            app.saved.sort_mode.label(lang)
+        );
+        let rw = self.measure(&right_hint, (11.0 * s).round());
+        self.draw_text(
+            &self.fit(
+                &title_str,
+                (w - rw - (30.0 * s).round()).max(80.0),
+                (14.5 * s).round(),
+            ),
+            left_x + (12.0 * s).round(),
+            top_y + (8.0 * s).round(),
+            (14.5 * s).round(),
+            pal.ink,
+        );
+        self.draw_text(
+            &right_hint,
+            left_x + w - rw - (12.0 * s).round(),
+            top_y + (10.0 * s).round(),
+            (11.0 * s).round(),
+            pal.accent_text(),
+        );
+
+        let body_y = top_y + hdr_h + (8.0 * s).round();
+        let body_h = (avail_h - hdr_h - prog_h - footer_h - (18.0 * s).round()).max(160.0 * s);
+        draw_hero_sheet(
+            left_x,
+            body_y,
+            w,
+            body_h,
+            pal.sheet_fill(shelf.tint),
+            pal,
+            s,
+        );
+
+        if count == 0 {
+            self.draw_text_centered(
+                lang.t("No items on this shelf yet", "该货架暂时为空"),
+                left_x + w * 0.5,
+                body_y + body_h * 0.48,
+                (16.0 * s).round(),
+                pal.ink,
+            );
+        } else {
+            let cols = app.lib_grid_cols.clamp(2, 4);
+            let rows: usize = if body_h >= 340.0 * s && cols == 2 {
+                3
+            } else {
+                2
+            };
+            let per_page = cols * rows;
+            let page = app.lib_idx / per_page;
+            let page_start = page * per_page;
+            let pad = (12.0 * s).round();
+            let gap = (10.0 * s).round();
+            let cell_w = (w - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+            let cell_h = (body_h - pad * 2.0 - gap * (rows as f32 - 1.0)) / rows as f32;
+
+            for slot in 0..per_page {
+                let idx = page_start + slot;
+                if idx >= count {
+                    break;
+                }
+                let item = &app.apps[shelf.app_indices[idx]];
+                let col = slot % cols;
+                let row = slot / cols;
+                let cx = left_x + pad + col as f32 * (cell_w + gap);
+                let cy = body_y + pad + row as f32 * (cell_h + gap);
+                let selected = idx == app.lib_idx;
+
+                if selected {
+                    draw_pixel_box(
+                        cx,
+                        cy,
+                        cell_w,
+                        cell_h,
+                        pal.accent.base,
+                        pal.edge,
+                        pal.accent.light,
+                        pal.shade,
+                        (2.0 * s).max(1.0),
+                        true,
+                    );
+                } else {
+                    draw_pixel_box(
+                        cx,
+                        cy,
+                        cell_w,
+                        cell_h,
+                        pal.panel_body,
+                        pal.rule,
+                        pal.panel_band,
+                        pal.shade,
+                        1.0,
+                        true,
+                    );
+                }
+
+                let fg = if selected {
+                    ink_on(pal.accent.base)
+                } else {
+                    pal.ink
+                };
+                let sub = if selected {
+                    sub_ink_on(pal.accent.base)
+                } else {
+                    pal.muted
+                };
+
+                let thumb_sz = (cell_h - (44.0 * s).round())
+                    .min(cell_w - (24.0 * s).round())
+                    .clamp(38.0 * s, 82.0 * s)
+                    .round();
+                let tx = cx + (cell_w - thumb_sz) * 0.5;
+                let ty = cy + (10.0 * s).round();
+                self.draw_app_thumb(item, tx, ty, thumb_sz, pal, s);
+
+                // Crisp pixel-art top-right badge (favorite heart/star or update arrow — identical in EN & ZH)
+                let p = (2.0 * s).round().max(1.0);
+                if app.saved.favorites.contains(&item.id) {
+                    let col = if selected { fg } else { pal.fav_border };
+                    let bx = (cx + cell_w - p * 7.0 - (4.0 * s).round()).round();
+                    let by = (cy + (7.0 * s).round()).round();
+                    // 5x5 pixel star/diamond badge
+                    draw_rect(bx + p * 2.0, by, p, p * 5.0, col);
+                    draw_rect(bx, by + p * 2.0, p * 5.0, p, col);
+                    draw_rect(bx + p, by + p, p * 3.0, p * 3.0, col);
+                } else if item.has_update {
+                    let col = if selected { fg } else { pal.accent.base };
+                    let bx = (cx + cell_w - p * 7.0 - (4.0 * s).round()).round();
+                    let by = (cy + (7.0 * s).round()).round();
+                    // 5x5 pixel up-arrow update indicator
+                    draw_rect(bx + p * 2.0, by, p, p * 5.0, col);
+                    draw_rect(bx + p, by + p, p * 3.0, p, col);
+                    draw_rect(bx, by + p * 2.0, p * 5.0, p, col);
+                }
+
+                let name = self.fit(
+                    item.display_name(lang),
+                    cell_w - (14.0 * s).round(),
+                    (13.0 * s).round(),
+                );
+                self.draw_text_centered(
+                    &name,
+                    cx + cell_w * 0.5,
+                    ty + thumb_sz + (6.0 * s).round(),
+                    (13.0 * s).round(),
+                    fg,
+                );
+                let meta = platform_label(&item.platform, lang);
+                self.draw_text_centered(
+                    &self.fit(&meta, cell_w - (14.0 * s).round(), (10.0 * s).round()),
+                    cx + cell_w * 0.5,
+                    ty + thumb_sz + (22.0 * s).round(),
+                    (10.0 * s).round(),
+                    sub,
+                );
+            }
+        }
+
+        let prog_y = top_y + avail_h - footer_h - prog_h - (2.0 * s).round();
+        self.draw_progress_rail(pal, left_x, prog_y, w, app.lib_idx, count, s);
+
+        let footer_y = top_y + avail_h - footer_h;
+        self.draw_keycap_footer(
+            pal,
+            left_x,
+            footer_y,
+            w,
+            s,
+            &[
+                ("B", lang.t("Back", "返回"), false),
+                ("A", lang.t("Launch", "启动"), false),
+                ("X", lang.t("Options", "选项"), false),
+                ("Y", lang.t("Fav", "收藏"), is_fav),
+            ],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_library_carousel(
         &self,
         app: &LauncherApp,
         pal: &Palette,
@@ -1613,8 +1917,8 @@ impl Renderer {
             s,
             &[
                 ("B", lang.t("Back", "返回"), false),
+                ("L2", lang.t("Grid", "网格"), false),
                 ("X", lang.t("Options", "选项"), false),
-                ("SELECT", lang.t("Search", "搜索"), false),
                 ("Y", lang.t("Fav", "收藏"), is_fav),
             ],
         );
@@ -1632,40 +1936,102 @@ impl Renderer {
         s: f32,
     ) {
         let lang = app.lang();
+        let tab_h = (28.0 * s).round();
         let footer_h = (36.0 * s).round();
         let prog_h = (16.0 * s).round();
-        let dock_h = (158.0 * s).round();
-        let hero_h =
-            (avail_h - footer_h - prog_h - dock_h - (16.0 * s).round()).max((138.0 * s).round());
+        let dock_h = (154.0 * s).round();
+        let hero_y = top_y + tab_h + (6.0 * s).round();
+        let hero_h = (avail_h - tab_h - footer_h - prog_h - dock_h - (22.0 * s).round())
+            .max((124.0 * s).round());
         let hero_w = w;
 
-        let tint = app
-            .store_picks
+        // 4 BananaOS-style Store tabs: All | Games | Apps | Updates
+        let tab_gap = (6.0 * s).round();
+        let tab_w = (w - tab_gap * 3.0) / 4.0;
+        let updates_cnt = app.apps.iter().filter(|a| a.has_update).count();
+        for (ti, &tab) in StoreTab::ALL.iter().enumerate() {
+            let tx = left_x + ti as f32 * (tab_w + tab_gap);
+            let active = tab == app.store_tab;
+            let raw_lbl = if tab == StoreTab::Updates && updates_cnt > 0 {
+                format!("{} ({updates_cnt})", tab.label(lang))
+            } else {
+                tab.label(lang).to_string()
+            };
+            let lbl = self.fit(&raw_lbl, tab_w - (10.0 * s).round(), (12.0 * s).round());
+            if active {
+                draw_pixel_box(
+                    tx,
+                    top_y,
+                    tab_w,
+                    tab_h,
+                    pal.accent.base,
+                    pal.edge,
+                    pal.accent.light,
+                    pal.shade,
+                    (1.5 * s).max(1.0),
+                    false,
+                );
+                self.draw_text_centered(
+                    &lbl,
+                    tx + tab_w * 0.5,
+                    top_y + (7.0 * s).round(),
+                    (12.0 * s).round(),
+                    ink_on(pal.accent.base),
+                );
+            } else {
+                draw_pixel_box(
+                    tx,
+                    top_y,
+                    tab_w,
+                    tab_h,
+                    pal.panel_body,
+                    pal.rule,
+                    pal.panel_band,
+                    pal.shade,
+                    1.0,
+                    false,
+                );
+                self.draw_text_centered(
+                    &lbl,
+                    tx + tab_w * 0.5,
+                    top_y + (7.0 * s).round(),
+                    (12.0 * s).round(),
+                    pal.muted,
+                );
+            }
+        }
+
+        let filtered = app.filtered_store_picks();
+        let cur_pick = filtered
             .get(app.pick_idx)
+            .and_then(|&i| app.store_picks.get(i));
+
+        let tint = cur_pick
             .and_then(|p| p.color.as_deref().and_then(Rgba::from_hex_str))
             .unwrap_or_else(|| Rgba::hex(0xf0832c));
-        draw_hero_sheet(left_x, top_y, hero_w, hero_h, pal.sheet_fill(tint), pal, s);
+        draw_hero_sheet(left_x, hero_y, hero_w, hero_h, pal.sheet_fill(tint), pal, s);
 
-        if let Some(pick) = app.store_picks.get(app.pick_idx) {
-            let portrait_stack = hero_h > hero_w * 0.78 && hero_h > 210.0 * s;
+        if let Some(pick) = cur_pick {
+            let installed = app.is_pick_installed(pick);
+            let portrait_stack = hero_h > hero_w * 0.78 && hero_h > 200.0 * s;
             let (art_sz, art_x, art_y, info_x, info_w, mut iy) = if portrait_stack {
-                let sz = (hero_h * 0.34).clamp(72.0 * s, 118.0 * s).round();
+                let sz = (hero_h * 0.34).clamp(68.0 * s, 110.0 * s).round();
                 let ax = left_x + (hero_w - sz) * 0.5;
-                let ay = top_y + (16.0 * s).round();
+                let ay = hero_y + (14.0 * s).round();
                 (
                     sz,
                     ax,
                     ay,
                     left_x + (18.0 * s).round(),
                     hero_w - (36.0 * s).round(),
-                    ay + sz + (12.0 * s).round(),
+                    ay + sz + (10.0 * s).round(),
                 )
             } else {
-                let sz = (hero_h - (36.0 * s).round())
-                    .clamp(80.0 * s, 136.0 * s)
+                let sz = (hero_h - (32.0 * s).round())
+                    .clamp(76.0 * s, 128.0 * s)
                     .round();
                 let ax = left_x + (20.0 * s).round();
-                let ay = top_y + (hero_h - sz) * 0.5;
+                let ay = hero_y + (hero_h - sz) * 0.5;
                 let ix = ax + sz + (20.0 * s).round();
                 (
                     sz,
@@ -1673,22 +2039,25 @@ impl Renderer {
                     ay,
                     ix,
                     left_x + hero_w - ix - (16.0 * s).round(),
-                    ay.max(top_y + (16.0 * s).round()),
+                    ay.max(hero_y + (14.0 * s).round()),
                 )
             };
-            self.draw_color_card(art_x, art_y, art_sz, tint, pick.display_name(lang), pal, s);
+            if let Some(inst) = installed {
+                self.draw_app_thumb(inst, art_x, art_y, art_sz, pal, s);
+            } else {
+                self.draw_color_card(art_x, art_y, art_sz, tint, pick.display_name(lang), pal, s);
+            }
 
-            self.draw_text(
-                "GIZLET STORE PICKS",
-                info_x,
-                iy,
-                (10.5 * s).round(),
-                pal.accent.base,
-            );
-            iy += (15.0 * s).round();
-            let title = self.fit(pick.display_name(lang), info_w, (20.0 * s).round());
-            self.draw_text(&title, info_x, iy, (20.0 * s).round(), pal.ink);
-            iy += (25.0 * s).round();
+            let status_eye = match installed {
+                Some(a) if a.has_update => lang.t("UPDATE AVAILABLE", "发现新版本"),
+                Some(_) => lang.t("INSTALLED", "已安装"),
+                None => lang.t("GIZLET STORE", "GIZLET 商店"),
+            };
+            self.draw_text(status_eye, info_x, iy, (10.5 * s).round(), pal.accent.base);
+            iy += (14.0 * s).round();
+            let title = self.fit(pick.display_name(lang), info_w, (19.0 * s).round());
+            self.draw_text(&title, info_x, iy, (19.0 * s).round(), pal.ink);
+            iy += (23.0 * s).round();
             let sep = lang.t("  |  ", "  ·  ");
             let meta = format!(
                 "{}{sep}{}{sep}v{}",
@@ -1700,59 +2069,64 @@ impl Renderer {
                     &pick.version
                 }
             );
-            let mfit = self.fit(&meta, info_w, (11.5 * s).round());
-            self.draw_text(&mfit, info_x, iy, (11.5 * s).round(), pal.muted);
-            iy += (18.0 * s).round();
+            let mfit = self.fit(&meta, info_w, (11.0 * s).round());
+            self.draw_text(&mfit, info_x, iy, (11.0 * s).round(), pal.muted);
+            iy += (16.0 * s).round();
             draw_rect(info_x, iy, info_w, 1.0, pal.rule);
-            iy += (10.0 * s).round();
+            iy += (8.0 * s).round();
             self.draw_wrapped(
                 pick.display_desc(lang),
                 info_x,
                 iy,
                 info_w,
-                (13.0 * s).round(),
+                (12.5 * s).round(),
                 3,
                 pal.ink,
             );
         } else {
-            let msg = if app.store_loaded {
+            let msg = if app.store_tab == StoreTab::Updates && app.store_loaded {
                 lang.t(
-                    "Could not reach Gizlet Store - press X to open built-in Store",
-                    "暂未拉取到商店列表，按 X 打开内置商店",
+                    "All installed apps are up to date",
+                    "当前已安装应用均为最新版本",
+                )
+            } else if app.store_loaded {
+                lang.t(
+                    "Could not reach Gizlet Store - check network or press X",
+                    "暂未拉取到商店列表，请检查网络或按 X 切换",
                 )
             } else {
                 lang.t(
-                    "Fetching popular Gizlets from gizlet.io...",
-                    "正在从 gizlet.io 拉取热门应用...",
+                    "Fetching Gizlet Store catalog...",
+                    "正在从 gizlet.io 拉取商店列表...",
                 )
             };
             self.draw_text_centered(
-                &self.fit(msg, hero_w - (32.0 * s).round(), (14.5 * s).round()),
+                &self.fit(msg, hero_w - (32.0 * s).round(), (14.0 * s).round()),
                 left_x + hero_w * 0.5,
-                top_y + hero_h * 0.48,
-                (14.5 * s).round(),
+                hero_y + hero_h * 0.48,
+                (14.0 * s).round(),
                 pal.ink,
             );
         }
 
-        let dock_y = top_y + hero_h + (8.0 * s).round();
-        let count = app.store_picks.len();
+        let dock_y = hero_y + hero_h + (6.0 * s).round();
+        let count = filtered.len();
         let prev_t = if count > 1 {
-            app.store_picks[(app.pick_idx + count - 1) % count].display_name(lang)
+            app.store_picks[filtered[(app.pick_idx + count - 1) % count]].display_name(lang)
         } else {
             ""
         };
         let next_t = if count > 1 {
-            app.store_picks[(app.pick_idx + 1) % count].display_name(lang)
+            app.store_picks[filtered[(app.pick_idx + 1) % count]].display_name(lang)
         } else {
             ""
         };
         self.draw_lr_header(pal, left_x, dock_y, hero_w, prev_t, next_t, s);
 
-        let bubble_y = dock_y + (20.0 * s).round();
-        let bubble_h = (52.0 * s).round();
+        let bubble_y = dock_y + (19.0 * s).round();
+        let bubble_h = (50.0 * s).round();
         let bubble_w = hero_w.min(480.0 * s);
-        let (bt, bs) = if let Some(pick) = app.store_picks.get(app.pick_idx) {
+        let (bt, bs) = if let Some(pick) = cur_pick {
             (pick.display_name(lang).to_string(), pick.repo.clone())
         } else {
             (
@@ -1771,8 +2145,19 @@ impl Renderer {
             s,
         );
 
-        let track_y = bubble_y + bubble_h + (18.0 * s).round();
+        let track_y = bubble_y + bubble_h + (16.0 * s).round();
         let scroll = app.pick_scroll_pos();
+        let action_word = if app.host.can("system.open") {
+            lang.t("VIEW", "详情")
+        } else if let Some(pick) = cur_pick {
+            match app.is_pick_installed(pick) {
+                Some(a) if a.has_update => lang.t("UPDATE", "更新"),
+                Some(_) => lang.t("OPEN", "启动"),
+                None => lang.t("GET", "安装"),
+            }
+        } else {
+            lang.t("GET", "安装")
+        };
         self.draw_slot_carousel(
             pal,
             left_x,
@@ -1782,15 +2167,19 @@ impl Renderer {
             count,
             app.pick_idx,
             scroll,
-            lang.t("VIEW", "详情"),
+            action_word,
             |idx, x, y, sz| {
-                let p = &app.store_picks[idx];
-                let col = p
-                    .color
-                    .as_deref()
-                    .and_then(Rgba::from_hex_str)
-                    .unwrap_or_else(|| Rgba::hex(0xf0832c));
-                self.draw_color_card(x, y, sz, col, p.display_name(lang), pal, s);
+                let p = &app.store_picks[filtered[idx]];
+                if let Some(inst) = app.is_pick_installed(p) {
+                    self.draw_app_thumb(inst, x, y, sz, pal, s);
+                } else {
+                    let col = p
+                        .color
+                        .as_deref()
+                        .and_then(Rgba::from_hex_str)
+                        .unwrap_or_else(|| Rgba::hex(0xf0832c));
+                    self.draw_color_card(x, y, sz, col, p.display_name(lang), pal, s);
+                }
             },
         );
 
@@ -1798,19 +2187,35 @@ impl Renderer {
         self.draw_progress_rail(pal, left_x, prog_y, hero_w, app.pick_idx, count, s);
 
         let footer_y = top_y + avail_h - footer_h;
-        self.draw_keycap_footer(
-            pal,
-            left_x,
-            footer_y,
-            hero_w,
-            s,
-            &[
-                ("B", lang.t("Back", "返回"), false),
-                ("A", lang.t("Store Page", "打开详情"), false),
-                ("X", lang.t("All Store", "全部商店"), false),
-                ("Y", lang.t("Updates", "检查更新"), false),
-            ],
-        );
+        if app.host.can("system.open") {
+            self.draw_keycap_footer(
+                pal,
+                left_x,
+                footer_y,
+                hero_w,
+                s,
+                &[
+                    ("B", lang.t("Back", "返回"), false),
+                    ("A", lang.t("Store Page", "打开详情"), false),
+                    ("X", lang.t("All Store", "全部商店"), false),
+                    ("Y", lang.t("Updates", "检查更新"), false),
+                ],
+            );
+        } else {
+            self.draw_keycap_footer(
+                pal,
+                left_x,
+                footer_y,
+                hero_w,
+                s,
+                &[
+                    ("B", lang.t("Back", "返回"), false),
+                    ("A", action_word, false),
+                    ("X", lang.t("Tab", "切分类"), false),
+                    ("Y", lang.t("Updates", "可更新"), false),
+                ],
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1843,24 +2248,34 @@ impl Renderer {
             (1.5 * s).max(1.0),
             true,
         );
-        self.draw_text(
-            lang.t("Quick Filter (A-Z)", "字母快速筛选"),
-            pad_x + (12.0 * s).round(),
-            top_y + (9.0 * s).round(),
-            (15.0 * s).round(),
-            pal.ink,
+        let hdr_title = format!(
+            "{}  [{}]",
+            lang.t("Filter", "快速筛选"),
+            app.search_scope.label(lang)
         );
         let cnt = format!(
-            "{} {}",
+            "{} {}  |  L2/R2 {}",
             app.search_results.len(),
-            lang.t("matches", "项结果")
+            lang.t("matches", "项"),
+            lang.t("Scope", "分类")
         );
-        let cw = self.measure(&cnt, (13.0 * s).round());
+        let cw = self.measure(&cnt, (12.0 * s).round());
+        self.draw_text(
+            &self.fit(
+                &hdr_title,
+                (panel_w - cw - (30.0 * s).round()).max(80.0),
+                (14.5 * s).round(),
+            ),
+            pad_x + (12.0 * s).round(),
+            top_y + (9.0 * s).round(),
+            (14.5 * s).round(),
+            pal.ink,
+        );
         self.draw_text(
             &cnt,
             pad_x + panel_w - cw - (12.0 * s).round(),
             top_y + (10.0 * s).round(),
-            (13.0 * s).round(),
+            (12.0 * s).round(),
             pal.accent.base,
         );
 
@@ -2870,8 +3285,8 @@ impl Renderer {
                 self.draw_text(
                     &self.fit(
                         lang.t(
-                            "Gizlet OS Custom Launcher Example",
-                            "Gizlet OS 官方自定义启动器示例",
+                            "BananaOS-Style Pixel Launcher for Gizlet OS",
+                            "BananaOS 风格 · 质子 OS 像素主屏启动器",
                         ),
                         text_w - sz - (12.0 * s).round(),
                         (11.5 * s).round(),
@@ -2885,8 +3300,8 @@ impl Renderer {
             }
 
             let intro = lang.t(
-                "This launcher is an official full-featured example of a custom home screen for Gizlet OS, inspired by BananaOS (BananaLinux) - a lightweight Linux firmware with a pixel-art menu for handhelds.",
-                "本启动器是 Gizlet OS 自定义主屏启动器的完整官方示例，界面风格与像素素材致敬并依开源协议复用自 BananaOS（BananaLinux）—— 一款为双屏掌机打造的轻量像素风 Linux 系统。",
+                "A full-featured pixel-art launcher for Gizlet OS supporting both direct secondary launch and full home-screen replacement, inspired by BananaOS (BananaLinux).",
+                "面向质子 OS 打造的完整像素风启动器，同时支持直接二次启动与开机主屏接管；界面风格与像素素材致敬并依开源协议复用自 BananaOS（BananaLinux）。",
             );
             let max_intro_lines = if portrait_stack { 4 } else { 5 };
             y += self.draw_wrapped(
@@ -2900,8 +3315,8 @@ impl Renderer {
             ) + (8.0 * s).round();
 
             let cap = lang.t(
-                "Demonstrates all 8 Gizlet host proxy permissions: apps, status, system pages, device controls, external files, saves, packages, plus public Store API & background audio.",
-                "完整演示 Gizlet OS 全部 8 项宿主代理权限：应用列表与启动、设备状态、系统页跳转、音量亮度与后台媒体、外部文件、存档保险箱、存储与包管理，以及商店目录与后台音频协作。",
+                "Includes smart library shelves, Carousel & Grid views, Store browsing & install, A-Z/scope search, Dark/Light & 7 accents, plus full host tools (files, saves, storage, settings).",
+                "涵盖全部应用与平台货架、轮播/网格双视图、商店浏览安装与更新、分类快筛、暗/浅与 7 种强调色，以及文件、存档、存储与系统设置工具箱。",
             );
             if !portrait_stack || y + (48.0 * s).round() < qr_y {
                 y += self.draw_wrapped(
@@ -3033,7 +3448,7 @@ impl Renderer {
                 (
                     "Gizlet Banana Style Launcher",
                     "MIT License",
-                    "Official Gizlet OS custom launcher example (github.com/gizlet/banana-linux-style-launcher)",
+                    "BananaOS-style custom launcher for Gizlet OS (github.com/gizlet/banana-linux-style-launcher)",
                 ),
             ];
             let row_h = ((body_h - (54.0 * s).round()) / rows.len() as f32).min(46.0 * s);
@@ -3149,8 +3564,8 @@ impl Renderer {
             self.draw_text(
                 &self.fit(
                     lang.t(
-                        "Gizlet OS Official Custom Launcher Example",
-                        "Gizlet OS 自定义主屏启动器官方示例",
+                        "BananaOS-Style Pixel Launcher for Gizlet OS",
+                        "BananaOS 风格 · 质子 OS 像素主屏启动器",
                     ),
                     title_max,
                     (11.5 * s).round(),
@@ -3177,7 +3592,7 @@ impl Renderer {
         let mut y = my + (68.0 * s).round();
         let body = lang.t(
             "Inspired by BananaOS (BananaLinux) - a crisp pixel-art Linux firmware for handhelds. Curated MIT, SIL OFL 1.1 & CC0 assets are reused with full attribution.",
-            "本启动器致敬开源项目 BananaOS（BananaLinux），完整遵循 MIT / SIL OFL 1.1 / CC0 许可复用其像素界面配色、字体、图标与音效，并全面接入 Gizlet OS 宿主代理能力。",
+            "界面风格致敬开源项目 BananaOS（BananaLinux），依 MIT / SIL OFL 1.1 / CC0 协议复用其像素元素、字体、图标与音效。支持直接打开二次启动，也可设为开机主屏解锁全部设备工具。",
         );
         y += self.draw_wrapped(
             body,
@@ -3370,6 +3785,14 @@ impl Renderer {
                     lang.t("Brightness", "屏幕亮度").into(),
                     format!("< {}% >", app.status.brightness),
                 ),
+                QuickItem::LibraryView => (
+                    lang.t("Library View", "应用库视图").into(),
+                    format!("< {} >", app.saved.library_view.label(lang)),
+                ),
+                QuickItem::SortMode => (
+                    lang.t("Sort Order", "应用排序").into(),
+                    format!("< {} >", app.saved.sort_mode.label(lang)),
+                ),
                 QuickItem::Theme => (
                     lang.t("Theme", "像素主题").into(),
                     match app.saved.theme {
@@ -3407,8 +3830,13 @@ impl Renderer {
                 }
                 QuickItem::Sleep => (lang.t("Sleep Handheld", "立即休眠").into(), "→".into()),
                 QuickItem::PowerMenu => (lang.t("Power Options", "电源选项").into(), "→".into()),
+                QuickItem::HomeSetupGuide => (
+                    lang.t("Set as Home Launcher Guide", "设为开机主屏指引")
+                        .into(),
+                    "→".into(),
+                ),
                 QuickItem::SystemHome => (
-                    lang.t("Return to System Home", "返回系统默认主屏").into(),
+                    lang.t("Return to System Home", "返回系统桌面").into(),
                     "→".into(),
                 ),
                 QuickItem::AboutBanana => (

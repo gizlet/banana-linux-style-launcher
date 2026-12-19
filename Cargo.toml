@@ -1,10 +1,10 @@
 [package]
 name = "banana-style-launcher"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "BananaOS-style pixel-art custom home screen launcher example for Gizlet OS"
+description = "BananaOS-style pixel-art launcher for Gizlet OS supporting both direct secondary launch and full home screen replacement"
 
 [dependencies]
 libc = "0.2"
