@@ -23,10 +23,11 @@ pub const BANANA_GITHUB: &str = "https://github.com/Bananalinux/BananaLinux";
 
 /// Static Chinese UI characters pre-baked into the CJK pixel font atlas at boot
 /// to avoid mid-frame atlas rebuild spikes on handheld GPUs.
-pub const SCREEN_TITLES_ZH_SEED: &str = "°·×—•…→▶▸▾◀★☆♪✕、。一三上下不与世个中为主义之乐二于云享亮介从代以件任份企休体作使例依保停储像儿先入全公六共关其具内出分切列刚创删到制前力办加务动助包匹区协单占卡即卷卸原及双取口只可台司吃合后含启商器回图在地块型士声备复外大天夹始媒子字存孤安完官定实客室宫宿导寿射将小就屏展工已幕平并序库应店度建开式强当录影往循快态恢情意戏成或户所打扫拉择持挂按换据捷授掌排接控搜播操支收放效敬数整文新方无时明星映昨是显暂暗更最有服未本机权材条板析果架查标格案档检植模次欢款歌正母沙没法浅浏消清游源漂演灯热牙物状王玩理生用电界的盒盘目直看眠码确示离积移程空立童端第筛签管箱类精系素索级线组绍结络统继绪续维网置群胃能自至致色节芽菜蓝蕉藏行街表袋装要视览言计认议许设试该详语误说请读调谢货质超跳转轻载输达迎运近返进远连退选速造遵部配量钟锁错键门闭间队限除险需震静面音页项预频题风餐香骑鹅默（），：";
+pub const SCREEN_TITLES_ZH_SEED: &str = "°·×—•…→▶▸▾◀★☆♪✕、。一三上下不与世个中为主义之乐二于云享亮介从代以件任份企休体作使例依保停储像儿先入全公六共关其具内出分切列刚创删到制前力办加务动助包匹区协单占卡即卷卸原及双取口只可台司吃合后含启商器回图在地块型士声备复外大天夹始媒子字存孤安完官定实客室宫宿导寿射将小就屏展工已幕平并序库应店度建开式强当录影往循快态恢情意戏成或户所打扫拉择持挂按换据捷授掌排接控搜播操支收放效敬数整文新方无时明星映昨是显暂暗更最有服未本机权材条板析果架查标格案档检植模次欢款歌正母沙没法浅浏消清游源漂演灯热牙物状王玩理生用电界的盒盘目直看眠码确示离积移程空立童端第筛签管箱类精系素索级线组绍结络统继绪续维网置群胃能自至致色节芽菜蓝蕉藏行街表袋装要视览言计认议许设试该详语误说请读调谢货质超跳转轻载输达迎运近返进远连退选速造遵部配量钟锁错键门闭间队限除险需震静面音页项预频题风餐香骑鹅默（），：「」引导步骤步即可未连接宿主代理先体验再切替步骤好偏保存下效生";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    SetupGuide,
     Home,
     Library,
     StorePicks,
@@ -215,6 +216,7 @@ pub struct LauncherApp {
     // Tools & sub-screens state
     pub tools_cursor: usize,
     pub settings_cursor: usize,
+    pub grid_cols: usize,
 
     // Files browser (`fs.external`)
     pub volumes: Vec<ExternalVolume>,
@@ -262,24 +264,41 @@ impl LauncherApp {
             s
         };
 
-        let (apps, apps_error) = match host.apps_list(true, false) {
-            Ok(list) => (list, None),
-            Err(err) if err.code == "permission_denied" => (
-                Vec::new(),
-                Some(
-                    "Allow \"Read installed apps\" in this launcher's details, or press FN > Quit."
-                        .into(),
+        let unconnected = host.is_unconnected();
+        let (apps, apps_error) = if unconnected {
+            (Vec::new(), None)
+        } else {
+            match host.apps_list(true, false) {
+                Ok(list) => (list, None),
+                Err(err) if err.code == "permission_denied" => (
+                    Vec::new(),
+                    Some(
+                        "Allow \"Read installed apps\" in this launcher's details, or press FN > Quit."
+                            .into(),
+                    ),
                 ),
-            ),
-            Err(err) => (Vec::new(), Some(err.to_string())),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            }
         };
-        let status = host.status_get().unwrap_or_default();
-        let downloads = host.downloads_list().unwrap_or_default();
+        let status = if unconnected {
+            DeviceStatus::default()
+        } else {
+            host.status_get().unwrap_or_default()
+        };
+        let downloads = if unconnected {
+            Vec::new()
+        } else {
+            host.downloads_list().unwrap_or_default()
+        };
         let kids = host.kids_mode();
         let shelves = build_shelves(&apps, &saved.favorites, kids);
 
         // Restore focus from return_context.app_id when returning from a launched app.
-        let mut screen = Screen::Home;
+        let mut screen = if unconnected {
+            Screen::SetupGuide
+        } else {
+            Screen::Home
+        };
         let mut shelf_idx = shelves
             .iter()
             .position(|s| s.key == saved.last_shelf)
@@ -287,7 +306,8 @@ impl LauncherApp {
             .unwrap_or(0);
         let mut lib_idx = 0usize;
 
-        if let Some(rc) = host.hello().return_context.clone()
+        if !unconnected
+            && let Some(rc) = host.hello().return_context.clone()
             && !rc.app_id.is_empty()
             && let Some(app_pos) = apps.iter().position(|a| a.id == rc.app_id)
         {
@@ -317,7 +337,7 @@ impl LauncherApp {
             saved.last_app_id = Some(rc.app_id);
         }
 
-        let modal = if !suppress_welcome && !saved.seen_welcome {
+        let modal = if !unconnected && !suppress_welcome && !saved.seen_welcome {
             Modal::Welcome
         } else {
             Modal::None
@@ -361,6 +381,7 @@ impl LauncherApp {
             search_cursor: 0,
             tools_cursor: 0,
             settings_cursor: 0,
+            grid_cols: 3,
             volumes: Vec::new(),
             vol_idx: 0,
             fs_path: Vec::new(),
@@ -485,6 +506,16 @@ impl LauncherApp {
     }
 
     pub fn quick_items(&self) -> Vec<QuickItem> {
+        if self.host.is_unconnected() {
+            return vec![
+                QuickItem::Theme,
+                QuickItem::Accent,
+                QuickItem::Language,
+                QuickItem::Sounds,
+                QuickItem::AboutBanana,
+                QuickItem::SystemHome,
+            ];
+        }
         let kids = self.host.kids_mode();
         let mut items = vec![
             QuickItem::Volume,
@@ -620,18 +651,11 @@ impl LauncherApp {
         }
     }
 
-    /// Processes one logical button press (respecting `profile.swap_ab`).
-    pub fn on_button(&mut self, raw: Button) {
-        let btn = if self.swap_ab() {
-            match raw {
-                Button::A => Button::B,
-                Button::B => Button::A,
-                other => other,
-            }
-        } else {
-            raw
-        };
-
+    /// Processes one logical button press.
+    ///
+    /// Note: `gizlet-device-input` already applies `GIZLET_SWAP_AB` and
+    /// `GIZLET_INPUT_CONFIG`, so we intentionally do NOT swap A/B again here.
+    pub fn on_button(&mut self, btn: Button) {
         // Modals capture all input first.
         match self.modal.clone() {
             Modal::Welcome => {
@@ -657,6 +681,7 @@ impl LauncherApp {
         }
 
         match self.screen {
+            Screen::SetupGuide => self.on_setup_guide_button(btn),
             Screen::Home => self.on_home_button(btn),
             Screen::Library => self.on_library_button(btn),
             Screen::StorePicks => self.on_store_picks_button(btn),
@@ -669,6 +694,55 @@ impl LauncherApp {
             Screen::NowPlaying => self.on_now_playing_button(btn),
             Screen::SettingsGrid => self.on_settings_grid_button(btn),
             Screen::AboutBanana => self.on_about_button(btn),
+        }
+    }
+
+    fn on_setup_guide_button(&mut self, btn: Button) {
+        match btn {
+            Button::A | Button::B => {
+                self.save_if_enabled();
+                self.exit_code = 0;
+                self.should_exit = true;
+                self.pending_cues.push(Cue::Back);
+            }
+            Button::Y => {
+                self.saved.theme = self.saved.theme.toggle();
+                self.save_if_enabled();
+                let msg = match (self.saved.theme, self.lang()) {
+                    (crate::theme::ThemeMode::Dark, Lang::En) => "Theme saved: Banana Dark",
+                    (crate::theme::ThemeMode::Light, Lang::En) => "Theme saved: Banana Light",
+                    (crate::theme::ThemeMode::Dark, Lang::ZhCn) => "已保存主题：香蕉暗色",
+                    (crate::theme::ThemeMode::Light, Lang::ZhCn) => "已保存主题：香蕉浅色",
+                };
+                self.toast(msg, false);
+                self.pending_cues.push(Cue::Select);
+            }
+            Button::Left | Button::L1 => {
+                self.saved.accent = self.saved.accent.prev();
+                self.save_if_enabled();
+                let msg = match self.lang() {
+                    Lang::En => format!("Accent saved: {:?}", self.saved.accent),
+                    Lang::ZhCn => format!("已保存强调色：{:?}", self.saved.accent),
+                };
+                self.toast(msg, false);
+                self.pending_cues.push(Cue::Scroll);
+            }
+            Button::Right | Button::R1 => {
+                self.saved.accent = self.saved.accent.next();
+                self.save_if_enabled();
+                let msg = match self.lang() {
+                    Lang::En => format!("Accent saved: {:?}", self.saved.accent),
+                    Lang::ZhCn => format!("已保存强调色：{:?}", self.saved.accent),
+                };
+                self.toast(msg, false);
+                self.pending_cues.push(Cue::Scroll);
+            }
+            Button::X => {
+                self.about_tab = 0;
+                self.screen = Screen::AboutBanana;
+                self.pending_cues.push(Cue::Select);
+            }
+            _ => {}
         }
     }
 
@@ -742,6 +816,16 @@ impl LauncherApp {
                     } else {
                         self.launch_app(&id);
                     }
+                }
+            }
+            Button::B => {
+                // In Preview or normal App mode (not active home launcher), B exits cleanly back
+                // to the built-in Launcher so the user is never trapped.
+                if matches!(self.host.mode(), RunMode::Preview | RunMode::App) {
+                    self.save_if_enabled();
+                    self.exit_code = 0;
+                    self.should_exit = true;
+                    self.pending_cues.push(Cue::Back);
                 }
             }
             _ => {}
@@ -924,6 +1008,7 @@ impl LauncherApp {
 
     fn on_tools_button(&mut self, btn: Button) {
         const COUNT: usize = 6;
+        let cols = self.grid_cols.clamp(2, 3);
         match btn {
             Button::Left => {
                 self.tools_cursor = (self.tools_cursor + COUNT - 1) % COUNT;
@@ -933,8 +1018,12 @@ impl LauncherApp {
                 self.tools_cursor = (self.tools_cursor + 1) % COUNT;
                 self.pending_cues.push(Cue::Scroll);
             }
-            Button::Up | Button::Down => {
-                self.tools_cursor = (self.tools_cursor + 3) % COUNT;
+            Button::Up => {
+                self.tools_cursor = (self.tools_cursor + COUNT - cols) % COUNT;
+                self.pending_cues.push(Cue::Scroll);
+            }
+            Button::Down => {
+                self.tools_cursor = (self.tools_cursor + cols) % COUNT;
                 self.pending_cues.push(Cue::Scroll);
             }
             Button::B => {
@@ -1383,6 +1472,7 @@ impl LauncherApp {
 
     fn on_settings_grid_button(&mut self, btn: Button) {
         const COUNT: usize = SETTINGS_CARDS.len();
+        let cols = self.grid_cols.clamp(2, 3);
         match btn {
             Button::Left => {
                 self.settings_cursor = (self.settings_cursor + COUNT - 1) % COUNT;
@@ -1392,8 +1482,12 @@ impl LauncherApp {
                 self.settings_cursor = (self.settings_cursor + 1) % COUNT;
                 self.pending_cues.push(Cue::Scroll);
             }
-            Button::Up | Button::Down => {
-                self.settings_cursor = (self.settings_cursor + 3) % COUNT;
+            Button::Up => {
+                self.settings_cursor = (self.settings_cursor + COUNT - cols) % COUNT;
+                self.pending_cues.push(Cue::Scroll);
+            }
+            Button::Down => {
+                self.settings_cursor = (self.settings_cursor + cols) % COUNT;
                 self.pending_cues.push(Cue::Scroll);
             }
             Button::A => {
@@ -1420,7 +1514,11 @@ impl LauncherApp {
                 self.pending_cues.push(Cue::Scroll);
             }
             Button::B | Button::A => {
-                self.screen = Screen::Home;
+                self.screen = if self.host.is_unconnected() {
+                    Screen::SetupGuide
+                } else {
+                    Screen::Home
+                };
                 self.pending_cues.push(Cue::Back);
             }
             _ => {}
@@ -1539,7 +1637,13 @@ impl LauncherApp {
                     }
                     QuickItem::SystemHome if btn == Button::A => {
                         self.modal = Modal::None;
-                        self.open_system("home");
+                        if self.host.is_unconnected() {
+                            self.save_if_enabled();
+                            self.exit_code = 0;
+                            self.should_exit = true;
+                        } else {
+                            self.open_system("home");
+                        }
                     }
                     QuickItem::AboutBanana if btn == Button::A => {
                         self.modal = Modal::None;
@@ -1817,5 +1921,74 @@ mod tests {
             .find(|s| s.kind == ShelfKind::Favorites)
             .unwrap();
         assert_eq!(fav_shelf.app_indices.len(), 1);
+    }
+
+    #[test]
+    fn unconnected_mode_shows_setup_guide_and_exits_cleanly() {
+        let host = HostClient::unconnected(None);
+        let mut app = LauncherApp::new(host, false, false);
+        assert_eq!(app.screen, Screen::SetupGuide);
+        assert_eq!(app.modal, Modal::None);
+
+        let before_theme = app.saved.theme;
+        app.on_button(Button::Y);
+        assert_ne!(app.saved.theme, before_theme);
+
+        let before_accent = app.saved.accent;
+        app.on_button(Button::Right);
+        assert_ne!(app.saved.accent, before_accent);
+
+        // AboutBanana returns back to SetupGuide in unconnected mode
+        app.on_button(Button::X);
+        assert_eq!(app.screen, Screen::AboutBanana);
+        app.on_button(Button::B);
+        assert_eq!(app.screen, Screen::SetupGuide);
+
+        // Quick menu only exposes local setup items
+        app.on_button(Button::Start);
+        assert!(matches!(app.modal, Modal::QuickMenu { .. }));
+        app.on_button(Button::B);
+        assert_eq!(app.modal, Modal::None);
+
+        // Pressing B exits cleanly with status 0
+        app.on_button(Button::B);
+        assert!(app.should_exit);
+        assert_eq!(app.exit_code, 0);
+    }
+
+    #[test]
+    fn does_not_double_swap_ab_buttons() {
+        let mut host = HostClient::standalone("en");
+        if let HostClient::Standalone(ref mut s) = host {
+            s.hello.profile.swap_ab = true;
+        }
+        let mut app = LauncherApp::new(host, false, true);
+        let games_idx = app
+            .shelves
+            .iter()
+            .position(|s| s.kind == ShelfKind::Games)
+            .unwrap();
+        app.shelf_idx = games_idx;
+        // gizlet-device-input already swaps A/B, so Button::A must enter Library!
+        app.on_button(Button::A);
+        assert_eq!(app.screen, Screen::Library);
+        // Button::B must go back to Home!
+        app.on_button(Button::B);
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn grid_navigation_adapts_for_portrait_two_columns() {
+        let host = HostClient::standalone("en");
+        let mut app = LauncherApp::new(host, false, true);
+        app.screen = Screen::Tools;
+        app.grid_cols = 2;
+        app.tools_cursor = 0;
+        app.on_button(Button::Down);
+        assert_eq!(app.tools_cursor, 2);
+        app.on_button(Button::Down);
+        assert_eq!(app.tools_cursor, 4);
+        app.on_button(Button::Up);
+        assert_eq!(app.tools_cursor, 2);
     }
 }

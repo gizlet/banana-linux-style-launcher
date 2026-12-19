@@ -1,9 +1,10 @@
 id = "io.gizlet.banana-style-launcher"
-version = "0.1.0"
+version = "0.1.1"
 name = "Banana Style Launcher"
 kind = "app"
 category = "app"
 subcategories = ["launcher"]
+platform = "native"
 permissions = [
   "apps.read",
   "apps.launch",
@@ -14,8 +15,9 @@ permissions = [
   "saves.manage",
   "packages.manage",
 ]
-description = "A BananaOS-inspired pixel-art custom home screen for Gizlet OS with dark and light themes, 7 accents, smart platform shelves, A-Z search, quick controls, file browser, save vault, and storage tools."
+description = "BananaOS-inspired pixel-art custom home screen for Gizlet OS with dark and light themes, 7 accents, adaptive screens, smart platform shelves, A-Z search, quick controls, file browser, save vault, and storage tools."
 color = "#F0B429"
+pattern = "store/pattern.png"
 license = "MIT"
 runtime = 1
 icon = "store/icon.png"
@@ -26,17 +28,15 @@ screenshots = [
   "store/screenshots/03-home-light.png",
   "store/screenshots/04-tools-hub.png",
   "store/screenshots/05-quick-menu.png",
-  "store/screenshots/06-about-bananaos.png",
+  "store/screenshots/06-search-filter.png",
+  "store/screenshots/07-about-bananaos.png",
 ]
 
 [names]
 zh-CN = "香蕉像素启动器"
 
 [descriptions]
-zh-CN = "致敬 BananaOS 的质子 OS 像素风自定义主屏启动器：内置暗/浅双主题与 7 种强调色、智能平台货架、字母快筛、快捷控制面板、外部文件管理、存档保险箱与存储工具，完整示范 launcher 类 Gizlet 能力。"
-
-[links]
-website = "https://github.com/gizlet/banana-linux-style-launcher"
+zh-CN = "致敬 BananaOS 的质子 OS 像素风自定义主屏启动器：暗/浅双主题与 7 种强调色、全分辨率屏幕适配、智能平台货架、A-Z 字母快筛、快捷控制面板、外部文件管理、存档保险箱与存储工具，完整示范 launcher 类 Gizlet 能力。"
 
 [about]
 en = "store/about.en.md"
@@ -45,37 +45,37 @@ zh-CN = "store/about.zh-CN.md"
 [[controls]]
 button = "dpad"
 action = "Move focus across shelves, apps, and menus"
-actions = { zh-CN = "在货架、应用与菜单间移动焦点" }
+actions = { zh-CN = "在货架、应用与菜单间移动焦点（同步支持左摇杆）" }
 
 [[controls]]
 button = "a"
-action = "Open shelf, launch or resume app, confirm"
+action = "Open shelf, launch or resume app, or confirm"
 actions = { zh-CN = "进入货架、启动或继续应用、确认操作" }
 
 [[controls]]
 button = "b"
-action = "Back or close modal"
-actions = { zh-CN = "返回上一页或关闭弹窗" }
+action = "Go back, close modal, or exit Setup/Preview mode"
+actions = { zh-CN = "返回上一页、关闭弹窗，或在引导/试用模式下退出" }
 
 [[controls]]
 button = "x"
-action = "Home: resume audio or quick launch; Library: app options"
-actions = { zh-CN = "首页恢复播放或快启；列表打开应用选项" }
+action = "Resume audio, quick launch, app options, or About"
+actions = { zh-CN = "首页恢复播放或快启；列表打开应用选项；引导页查看关于" }
 
 [[controls]]
 button = "y"
-action = "Home: toggle Dark/Light theme; Library: toggle Favorite"
-actions = { zh-CN = "首页切换暗/浅主题；列表切换收藏" }
+action = "Toggle Dark/Light theme or toggle Favorite"
+actions = { zh-CN = "首页与引导页切换暗/浅主题；列表切换收藏" }
 
 [[controls]]
 button = "l"
-action = "Previous shelf, page, or tab"
-actions = { zh-CN = "切换上一个货架、字母或页签" }
+action = "Previous shelf, letter, accent color, or tab"
+actions = { zh-CN = "切换上一个货架、字母、强调色或页签" }
 
 [[controls]]
 button = "r"
-action = "Next shelf, page, or tab"
-actions = { zh-CN = "切换下一个货架、字母或页签" }
+action = "Next shelf, letter, accent color, or tab"
+actions = { zh-CN = "切换下一个货架、字母、强调色或页签" }
 
 [[controls]]
 button = "select"
@@ -87,6 +87,7 @@ button = "start"
 action = "Open Quick Menu and device controls"
 actions = { zh-CN = "打开快捷控制与设置菜单" }
 
+# Gizlet OS only: custom home launchers communicate with Gizlet OS over GIZLET_HOST_SOCK.
 [[packages]]
 target = "aarch64-unknown-linux-gnu"
 tier = "lite"

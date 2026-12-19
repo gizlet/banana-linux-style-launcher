@@ -3,6 +3,17 @@
 
 fn main() {
     println!("cargo:rerun-if-env-changed=GIZLET_RAYLIB_LIB");
+    println!("cargo:rerun-if-env-changed=GIZLET_APP_VERSION");
+    if let Ok(version) = std::env::var("GIZLET_APP_VERSION")
+        && !version.trim().is_empty()
+    {
+        println!("cargo:rustc-env=BANANA_APP_VERSION={}", version.trim());
+    } else {
+        println!(
+            "cargo:rustc-env=BANANA_APP_VERSION={}",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
     if std::env::var_os("CARGO_FEATURE_GIZLET_OS").is_none() {
         return;
     }

@@ -1,6 +1,6 @@
 [package]
 name = "banana-style-launcher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -26,3 +26,10 @@ path = "src/lib.rs"
 name = "banana-style-launcher"
 path = "src/main.rs"
 test = false
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 3

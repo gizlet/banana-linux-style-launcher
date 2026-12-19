@@ -52,6 +52,7 @@ pub enum RunMode {
     Launcher,
     Preview,
     App,
+    Setup,
 }
 
 impl RunMode {
@@ -59,6 +60,7 @@ impl RunMode {
         match s {
             "launcher" => Self::Launcher,
             "preview" => Self::Preview,
+            "setup" => Self::Setup,
             _ => Self::App,
         }
     }
@@ -68,6 +70,7 @@ impl RunMode {
             Self::Launcher => "launcher",
             Self::Preview => "preview",
             Self::App => "app",
+            Self::Setup => "setup",
         }
     }
 }
@@ -162,6 +165,34 @@ impl Hello {
 
     pub fn can(&self, perm: &str) -> bool {
         self.capabilities.contains(perm)
+    }
+
+    /// Fallback greeting used when launched directly without `GIZLET_HOST_SOCK`
+    /// (for example, opened from Apps before permissions are granted or before
+    /// setting Banana Style Launcher as the profile's home screen).
+    pub fn unconnected() -> Self {
+        let env_lang = std::env::var("GIZLET_LANG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "en".into());
+        let env_swap = std::env::var("GIZLET_SWAP_AB").as_deref() == Ok("1");
+        Self {
+            version: 1,
+            mode: RunMode::Setup,
+            kids_mode: false,
+            capabilities: BTreeSet::new(),
+            profile: Profile {
+                id: "default".into(),
+                name: "Player".into(),
+                language: env_lang,
+                theme: "dark".into(),
+                swap_ab: env_swap,
+                clock_24h: true,
+                battery_percent: true,
+                ui_sounds: true,
+            },
+            return_context: None,
+        }
     }
 }
 
@@ -889,6 +920,10 @@ impl StandaloneHost {
 pub enum HostClient {
     Socket(Box<SocketHost>),
     Standalone(Box<StandaloneHost>),
+    Unconnected {
+        hello: Box<Hello>,
+        reason: Option<String>,
+    },
 }
 
 impl HostClient {
@@ -901,14 +936,33 @@ impl HostClient {
         Self::Standalone(Box::new(StandaloneHost::new(lang)))
     }
 
+    pub fn unconnected(reason: Option<String>) -> Self {
+        Self::Unconnected {
+            hello: Box::new(Hello::unconnected()),
+            reason,
+        }
+    }
+
     pub fn is_standalone(&self) -> bool {
         matches!(self, Self::Standalone(_))
+    }
+
+    pub fn is_unconnected(&self) -> bool {
+        matches!(self, Self::Unconnected { .. })
+    }
+
+    pub fn unconnected_reason(&self) -> Option<&str> {
+        match self {
+            Self::Unconnected { reason, .. } => reason.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn hello(&self) -> &Hello {
         match self {
             Self::Socket(h) => &h.hello,
             Self::Standalone(s) => &s.hello,
+            Self::Unconnected { hello, .. } => hello,
         }
     }
 
@@ -927,7 +981,7 @@ impl HostClient {
     pub fn events(&mut self) -> Vec<HostEvent> {
         match self {
             Self::Socket(h) => h.events(),
-            Self::Standalone(_) => Vec::new(),
+            Self::Standalone(_) | Self::Unconnected { .. } => Vec::new(),
         }
     }
 
@@ -954,6 +1008,7 @@ impl HostClient {
                 .filter(|a| include_self || !a.is_self)
                 .cloned()
                 .collect()),
+            Self::Unconnected { .. } => Err(HostError::denied("apps.read")),
         }
     }
 
@@ -964,6 +1019,7 @@ impl HostClient {
                 Ok(must_exit(&res))
             }
             Self::Standalone(_) => Ok(false),
+            Self::Unconnected { .. } => Err(HostError::denied("apps.launch")),
         }
     }
 
@@ -974,6 +1030,7 @@ impl HostClient {
                 Ok(must_exit(&res))
             }
             Self::Standalone(_) => Ok(false),
+            Self::Unconnected { .. } => Err(HostError::denied("apps.launch")),
         }
     }
 
@@ -983,6 +1040,7 @@ impl HostClient {
                 .call("status.get", json!({}))
                 .map(|v| DeviceStatus::parse(&v)),
             Self::Standalone(s) => Ok(s.status.clone()),
+            Self::Unconnected { .. } => Err(HostError::denied("status.read")),
         }
     }
 
@@ -992,6 +1050,7 @@ impl HostClient {
                 .call("downloads.list", json!({}))
                 .map(|v| DownloadJob::parse_list(&v)),
             Self::Standalone(s) => Ok(s.downloads.clone()),
+            Self::Unconnected { .. } => Err(HostError::denied("status.read")),
         }
     }
 
@@ -1002,6 +1061,7 @@ impl HostClient {
                 Ok(must_exit(&res))
             }
             Self::Standalone(_) => Ok(false),
+            Self::Unconnected { .. } => Err(HostError::denied("system.open")),
         }
     }
 
@@ -1016,6 +1076,7 @@ impl HostClient {
                 s.status.volume = p;
                 Ok(p)
             }
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1029,6 +1090,7 @@ impl HostClient {
                 s.status.muted = muted;
                 Ok(muted)
             }
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1043,6 +1105,7 @@ impl HostClient {
                 s.status.brightness = p;
                 Ok(p)
             }
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1062,6 +1125,7 @@ impl HostClient {
                 }
                 Ok(())
             }
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1078,6 +1142,7 @@ impl HostClient {
                 }
                 Ok(p)
             }
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1091,6 +1156,7 @@ impl HostClient {
                 s.downloads.retain(|j| j.id != id);
                 Ok(())
             }
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1101,6 +1167,7 @@ impl HostClient {
                 Ok(())
             }
             Self::Standalone(_) => Ok(()),
+            Self::Unconnected { .. } => Err(HostError::denied("device.control")),
         }
     }
 
@@ -1132,6 +1199,7 @@ impl HostClient {
                 total_bytes: 63_864_569_856,
                 free_bytes: 41_231_686_041,
             }]),
+            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1192,6 +1260,7 @@ impl HostClient {
                     }])
                 }
             }
+            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1205,6 +1274,7 @@ impl HostClient {
                 Ok(())
             }
             Self::Standalone(_) => Ok(()),
+            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1218,6 +1288,7 @@ impl HostClient {
                 Ok(())
             }
             Self::Standalone(_) => Ok(()),
+            Self::Unconnected { .. } => Err(HostError::denied("fs.external")),
         }
     }
 
@@ -1262,6 +1333,7 @@ impl HostClient {
                     files: 6,
                 },
             ]),
+            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1274,6 +1346,7 @@ impl HostClient {
             Self::Standalone(_) => {
                 Ok(json!({ "path": dest_in_home, "bytes": 1_245_184, "files": 12 }))
             }
+            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1284,6 +1357,7 @@ impl HostClient {
                 json!({ "app_id": app_id, "src_in_home": src_in_home }),
             ),
             Self::Standalone(_) => Ok(json!({ "restored_files": 12, "restored_bytes": 1_245_184 })),
+            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1294,6 +1368,7 @@ impl HostClient {
                 Ok(res["cleared_bytes"].as_u64().unwrap_or(0))
             }
             Self::Standalone(_) => Ok(1_245_184),
+            Self::Unconnected { .. } => Err(HostError::denied("saves.manage")),
         }
     }
 
@@ -1335,6 +1410,7 @@ impl HostClient {
                     ("io.gizlet.runtime-ppsspp".into(), 24_800_000),
                 ],
             }),
+            Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
         }
     }
 
@@ -1353,6 +1429,7 @@ impl HostClient {
                 h.call("packages.install_local", params)
             }
             Self::Standalone(_) => Ok(json!({ "id": "dev.example.homebrew", "version": "1.0.0" })),
+            Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
         }
     }
 
@@ -1374,6 +1451,7 @@ impl HostClient {
                 s.apps.retain(|a| a.id != id);
                 Ok(Vec::new())
             }
+            Self::Unconnected { .. } => Err(HostError::denied("packages.manage")),
         }
     }
 }

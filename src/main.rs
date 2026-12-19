@@ -4,20 +4,26 @@
 //! Normal handheld / mock usage:
 //!   GIZLET_HOST_SOCK=/path/to/sock banana-style-launcher
 //!
+//! Direct launch from Apps before permissions / home launcher setup:
+//!   Opens cleanly into an interactive Setup Guide & Theme Preview (never crashes).
+//!
 //! Inspection without opening a window:
 //!   GIZLET_HOST_SOCK=/path/to/sock banana-style-launcher --list
 //!
 //! Standalone local preview (without `gizlet host mock`):
 //!   banana-style-launcher --demo [--lang zh-CN] [--width 1024 --height 768]
 //!
-//! Automated 1024x768 Store screenshot capture:
-//!   banana-style-launcher --capture store/screenshots
+//! Automated Store screenshot & card art capture:
+//!   banana-style-launcher --capture-store store
+//!
+//! Multi-resolution layout verification:
+//!   banana-style-launcher --capture-sizes /path/to/out [--lang zh-CN]
 
 use banana_style_launcher::app::{LauncherApp, Modal, Screen};
 use banana_style_launcher::audio::{OtherAudio, SoundBank};
 use banana_style_launcher::host::HostClient;
 use banana_style_launcher::i18n::Lang;
-use banana_style_launcher::render::{Renderer, find_assets_dir};
+use banana_style_launcher::render::{Renderer, find_assets_dir, grid_cols_for_size};
 use banana_style_launcher::state::ShelfKind;
 use banana_style_launcher::store;
 use banana_style_launcher::theme::{AccentId, ThemeMode};
@@ -26,7 +32,7 @@ use raylib_sys as rl;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ALL_BUTTONS: [Button; 14] = [
     Button::Up,
@@ -45,7 +51,13 @@ const ALL_BUTTONS: [Button; 14] = [
     Button::Select,
 ];
 
+const DIR_BUTTONS: [Button; 4] = [Button::Up, Button::Down, Button::Left, Button::Right];
+const REPEAT_INITIAL_DELAY: f32 = 0.34;
+const REPEAT_INTERVAL: f32 = 0.095;
+const STICK_DEADZONE: f32 = 0.55;
+
 struct CliArgs {
+    version_only: bool,
     list_only: bool,
     demo: bool,
     lang: String,
@@ -54,24 +66,40 @@ struct CliArgs {
     custom_size: bool,
     capture_dir: Option<PathBuf>,
     capture_store_dir: Option<PathBuf>,
+    capture_sizes_dir: Option<PathBuf>,
     no_welcome: bool,
 }
 
+fn parse_env_window() -> Option<(i32, i32)> {
+    let raw = std::env::var("GIZLET_WINDOW").ok()?;
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    let w: i32 = w.trim().parse().ok()?;
+    let h: i32 = h.trim().parse().ok()?;
+    (w >= 320 && h >= 240).then_some((w, h))
+}
+
 fn parse_args() -> CliArgs {
+    let env_win = parse_env_window();
     let mut out = CliArgs {
+        version_only: false,
         list_only: false,
         demo: false,
-        lang: "en".into(),
-        width: 640,
-        height: 480,
-        custom_size: false,
+        lang: std::env::var("GIZLET_LANG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "en".into()),
+        width: env_win.map_or(640, |(w, _)| w),
+        height: env_win.map_or(480, |(_, h)| h),
+        custom_size: env_win.is_some(),
         capture_dir: None,
         capture_store_dir: None,
+        capture_sizes_dir: None,
         no_welcome: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--version" | "-V" => out.version_only = true,
             "--list" => out.list_only = true,
             "--demo" => out.demo = true,
             "--no-welcome" => out.no_welcome = true,
@@ -110,6 +138,14 @@ fn parse_args() -> CliArgs {
                     out.height = 768;
                 }
             }
+            "--capture-sizes" => {
+                if let Some(v) = it.next() {
+                    out.capture_sizes_dir = Some(PathBuf::from(v));
+                    out.demo = true;
+                    out.width = 1280;
+                    out.height = 720;
+                }
+            }
             _ => {}
         }
     }
@@ -118,21 +154,28 @@ fn parse_args() -> CliArgs {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args();
+    if args.version_only {
+        println!("banana-style-launcher {}", env!("BANANA_APP_VERSION"));
+        return Ok(());
+    }
 
+    let boot_t0 = Instant::now();
     let host = if args.demo && std::env::var_os(banana_style_launcher::host::ENV_SOCK).is_none() {
         HostClient::standalone(&args.lang)
     } else {
         match HostClient::from_env() {
             Some(Ok(h)) => h,
-            Some(Err(e)) => return Err(format!("failed to connect GIZLET_HOST_SOCK: {e}").into()),
+            Some(Err(e)) => {
+                eprintln!(
+                    "banana-style-launcher: GIZLET_HOST_SOCK failed: {e}; entering setup guide"
+                );
+                HostClient::unconnected(Some(e.to_string()))
+            }
             None if args.demo => HostClient::standalone(&args.lang),
             None => {
-                return Err(
-                    "GIZLET_HOST_SOCK is not set. Set Banana Style Launcher as your home launcher \
-                     on Gizlet OS, run beside `gizlet host mock --socket /tmp/gizlet-host.sock`, \
-                     or pass `--demo` for a standalone preview."
-                        .into(),
-                );
+                // Installing an app grants zero permissions, so opening directly from Apps
+                // runs without GIZLET_HOST_SOCK. Never crash: show the interactive setup guide.
+                HostClient::unconnected(None)
             }
         }
     };
@@ -141,14 +184,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return print_summary(host);
     }
 
-    let is_capture = args.capture_dir.is_some() || args.capture_store_dir.is_some();
+    let is_capture = args.capture_dir.is_some()
+        || args.capture_store_dir.is_some()
+        || args.capture_sizes_dir.is_some();
     let persist = !is_capture && !host.is_standalone();
     let mut app = LauncherApp::new(host, persist, args.no_welcome || is_capture);
     let assets_dir = find_assets_dir();
 
     // Background public Gizlet Store catalog fetch (no host permission required).
     let (picks_tx, picks_rx) = mpsc::channel();
-    if !is_capture && !app.host.kids_mode() && !app.host.is_standalone() {
+    if !is_capture
+        && !app.host.kids_mode()
+        && !app.host.is_standalone()
+        && !app.host.is_unconnected()
+    {
         std::thread::spawn(move || {
             let mut wait = Duration::from_secs(2);
             loop {
@@ -183,7 +232,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 glfwInitHint(0x0005_1002, 0);
             }
         } else {
-            flags |= rl::ConfigFlags::FLAG_WINDOW_RESIZABLE as u32;
+            flags |= rl::ConfigFlags::FLAG_WINDOW_RESIZABLE as u32
+                | rl::ConfigFlags::FLAG_WINDOW_HIGHDPI as u32;
         }
     }
 
@@ -192,49 +242,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         (args.width, args.height)
     };
+    let batch_count = std::env::var("BANANA_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(if KMS { 48 } else { 1 })
+        .max(1);
+
+    let mut device_batch: Option<Box<rl::rlRenderBatch>> = None;
     unsafe {
-        rl::SetTraceLogLevel(if KMS {
+        let quiet = std::env::var_os("GIZLET_QUIET_LOGS").is_some_and(|v| v == "1");
+        rl::SetTraceLogLevel(if KMS && !quiet {
             rl::TraceLogLevel::LOG_INFO as i32
         } else {
             rl::TraceLogLevel::LOG_ERROR as i32
         });
         rl::SetConfigFlags(flags);
         rl::InitWindow(init_w, init_h, c"Banana Style Launcher".as_ptr());
-        if !rl::IsWindowReady() {
+        if !rl::IsWindowReady() || rl::rlGetShaderIdDefault() == 0 {
+            eprintln!("banana-style-launcher: could not open display window");
             return Err("could not open display window".into());
         }
         if KMS {
             rl::SetTraceLogLevel(rl::TraceLogLevel::LOG_ERROR as i32);
+        } else if !hidden {
+            rl::SetWindowMinSize(360, 360);
+        }
+        // Rotating render batch prevents Mali-G31 / Panfrost mid-frame VBO stalls
+        // whenever texture/font/shape switches flush the batch mid-frame.
+        if KMS || batch_count > 1 {
+            let mut batch = Box::new(rl::rlLoadRenderBatch(batch_count, 1024));
+            rl::rlSetRenderBatchActive(batch.as_mut());
+            device_batch = Some(batch);
         }
         rl::SetExitKey(0);
         rl::SetTargetFPS(60);
     }
 
-    let mut sounds = SoundBank::load(&assets_dir.join("sounds"), !is_capture);
-    let mut renderer = Renderer::new(assets_dir.clone());
+    let sounds = SoundBank::load(&assets_dir.join("sounds"), !is_capture);
+    let mut renderer = Renderer::with_initial_app(assets_dir.clone(), Some(&app));
+
+    let (init_sw, init_sh) = unsafe { (rl::GetScreenWidth().max(1), rl::GetScreenHeight().max(1)) };
+    eprintln!(
+        "banana-style-launcher v{} mode={} screen={}x{} assets={} ready={}ms",
+        env!("BANANA_APP_VERSION"),
+        app.host.mode().as_str(),
+        init_sw,
+        init_sh,
+        assets_dir.display(),
+        boot_t0.elapsed().as_millis()
+    );
+
+    if let Some(sizes_dir) = args.capture_sizes_dir {
+        let res = capture_multi_sizes(&mut app, &mut renderer, &sizes_dir);
+        cleanup(renderer, sounds, device_batch);
+        return res;
+    }
 
     if let Some(store_dir) = args.capture_store_dir {
         let shots_dir = store_dir.join("screenshots");
         let res =
             capture_store_screenshots(&mut app, &mut renderer, &shots_dir, args.width, args.height)
                 .and_then(|()| render_store_art(&assets_dir, &store_dir));
-        renderer.unload();
-        sounds.unload();
-        unsafe { rl::CloseWindow() };
+        cleanup(renderer, sounds, device_batch);
         return res;
     }
 
     if let Some(dir) = args.capture_dir {
         let res = capture_store_screenshots(&mut app, &mut renderer, &dir, args.width, args.height);
-        renderer.unload();
-        sounds.unload();
-        unsafe { rl::CloseWindow() };
+        cleanup(renderer, sounds, device_batch);
         return res;
     }
 
+    let perf_log = std::env::var_os("BANANA_PERF_LOG").is_some_and(|v| v == "1");
+    let mut frame_ms_samples: Vec<f32> = Vec::with_capacity(120);
     let mut input = Input::default();
+    let mut prev_stick_dir = [false; 4];
+    let mut dir_hold_timer = [0.0f32; 4];
+    let mut last_time = unsafe { rl::GetTime() };
+
     while !app.should_exit && !unsafe { rl::WindowShouldClose() } {
-        let dt = unsafe { rl::GetFrameTime() }.clamp(0.001, 0.1);
+        let frame_t0 = Instant::now();
+        let now = unsafe { rl::GetTime() };
+        let dt = ((now - last_time) as f32).clamp(0.001, 0.1);
+        last_time = now;
+
+        let (sw, sh) = unsafe { (rl::GetScreenWidth().max(1), rl::GetScreenHeight().max(1)) };
+        app.grid_cols = grid_cols_for_size(sw, sh);
         app.other_audio = other_audio.playing();
         app.tick(dt);
 
@@ -242,9 +335,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.set_store_picks(found);
         }
 
-        let frame = input.read(unsafe { rl::GetTime() });
+        let frame = input.read(now);
+        let mut presses = frame.presses;
+        let mut held = frame.mapped.buttons;
+
+        // Left analog stick doubles as D-pad navigation with clean edge detection.
+        let (sx, sy) = frame.mapped.sticks[0];
+        let stick_dir = [
+            sy < -STICK_DEADZONE,
+            sy > STICK_DEADZONE,
+            sx < -STICK_DEADZONE,
+            sx > STICK_DEADZONE,
+        ];
+        for (i, &btn) in DIR_BUTTONS.iter().enumerate() {
+            if stick_dir[i] {
+                held[btn as usize] = true;
+                if !prev_stick_dir[i] {
+                    presses[btn as usize] = true;
+                }
+            }
+        }
+        prev_stick_dir = stick_dir;
+
+        // Held directional key-repeat for fast browsing across long shelves and lists.
+        for (i, &btn) in DIR_BUTTONS.iter().enumerate() {
+            if presses[btn as usize] {
+                dir_hold_timer[i] = REPEAT_INITIAL_DELAY;
+            } else if held[btn as usize] {
+                dir_hold_timer[i] -= dt;
+                if dir_hold_timer[i] <= 0.0 {
+                    presses[btn as usize] = true;
+                    dir_hold_timer[i] = REPEAT_INTERVAL;
+                }
+            } else {
+                dir_hold_timer[i] = 0.0;
+            }
+        }
+
         for btn in ALL_BUTTONS {
-            if frame.presses[btn as usize] {
+            if presses[btn as usize] {
                 app.on_button(btn);
             }
         }
@@ -255,18 +384,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sounds.play(cue, sfx_on, other);
         }
 
-        let (sw, sh) = unsafe { (rl::GetScreenWidth().max(1), rl::GetScreenHeight().max(1)) };
+        if app.should_exit {
+            break;
+        }
+
         renderer.draw_frame(&app, sw, sh);
+
+        if perf_log {
+            frame_ms_samples.push(frame_t0.elapsed().as_secs_f32() * 1000.0);
+            if frame_ms_samples.len() >= 120 {
+                log_perf_samples(&mut frame_ms_samples);
+            }
+        }
+    }
+
+    if perf_log && !frame_ms_samples.is_empty() {
+        log_perf_samples(&mut frame_ms_samples);
     }
 
     app.save_if_enabled();
-    renderer.unload();
-    sounds.unload();
-    unsafe { rl::CloseWindow() };
-    if app.exit_code != 0 {
-        std::process::exit(app.exit_code);
+    let exit_code = app.exit_code;
+    cleanup(renderer, sounds, device_batch);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
     Ok(())
+}
+
+fn cleanup(
+    mut renderer: Renderer,
+    mut sounds: SoundBank,
+    device_batch: Option<Box<rl::rlRenderBatch>>,
+) {
+    renderer.unload();
+    sounds.unload();
+    if let Some(batch) = device_batch {
+        unsafe {
+            rl::rlSetRenderBatchActive(std::ptr::null_mut());
+            rl::rlUnloadRenderBatch(*batch);
+        }
+    }
+    unsafe { rl::CloseWindow() };
+}
+
+fn log_perf_samples(samples: &mut Vec<f32>) {
+    samples.sort_by(f32::total_cmp);
+    let n = samples.len();
+    let p50 = samples[n / 2];
+    let p95 = samples[(n * 95 / 100).min(n - 1)];
+    let max = samples[n - 1];
+    eprintln!("banana-perf ({n}f): p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms");
+    samples.clear();
 }
 
 fn print_summary(host: HostClient) -> Result<(), Box<dyn std::error::Error>> {
@@ -280,6 +448,9 @@ fn print_summary(host: HostClient) -> Result<(), Box<dyn std::error::Error>> {
         h.profile.language,
         h.capabilities
     );
+    if let Some(reason) = app.host.unconnected_reason() {
+        println!("unconnected_reason={reason}");
+    }
     if let Some(err) = &app.apps_error {
         println!("apps_error={err}");
     }
@@ -311,6 +482,61 @@ fn print_summary(host: HostClient) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn capture_multi_sizes(
+    app: &mut LauncherApp,
+    renderer: &mut Renderer,
+    dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
+    app.saved.favorites.insert("io.gizlet.overeaten".into());
+    app.saved.favorites.insert("io.gizlet.rustcraft".into());
+    app.shelves =
+        banana_style_launcher::state::build_shelves(&app.apps, &app.saved.favorites, false);
+    let games_idx = app
+        .shelves
+        .iter()
+        .position(|s| s.kind == ShelfKind::Games)
+        .unwrap_or(0);
+    app.saved.theme = ThemeMode::Dark;
+    app.saved.accent = AccentId::Yellow;
+    app.shelf_idx = games_idx;
+    app.shelf_scroll_from = games_idx as f32;
+    app.shelf_scroll_t = 1.0;
+
+    let sizes: [(&str, i32, i32); 5] = [
+        ("640x480", 640, 480),
+        ("720x720", 720, 720),
+        ("1024x768", 1024, 768),
+        ("1280x720", 1280, 720),
+        ("480x640", 480, 640),
+    ];
+
+    for (tag, w, h) in sizes {
+        let rt = unsafe { rl::LoadRenderTexture(w, h) };
+        app.grid_cols = grid_cols_for_size(w, h);
+        for (sname, scr) in [
+            ("home", Screen::Home),
+            ("library", Screen::Library),
+            ("tools", Screen::Tools),
+            ("about", Screen::AboutBanana),
+            ("setup", Screen::SetupGuide),
+        ] {
+            app.screen = scr;
+            app.modal = Modal::None;
+            // Warm glyphs on pass 1, then capture exact clean pass 2 into the RenderTexture2D.
+            for _ in 0..2 {
+                renderer.prepare_frame(app);
+                unsafe { rl::BeginTextureMode(rt) };
+                renderer.draw_scene(app, w, h);
+                unsafe { rl::EndTextureMode() };
+            }
+            export_render_texture(rt, &dir.join(format!("{tag}-{sname}.png")))?;
+        }
+        unsafe { rl::UnloadRenderTexture(rt) };
+    }
+    Ok(())
+}
+
 fn capture_store_screenshots(
     app: &mut LauncherApp,
     renderer: &mut Renderer,
@@ -324,6 +550,7 @@ fn capture_store_screenshots(
     app.saved.favorites.insert("io.gizlet.little-prince".into());
     app.shelves =
         banana_style_launcher::state::build_shelves(&app.apps, &app.saved.favorites, false);
+    app.grid_cols = grid_cols_for_size(w, h);
 
     let snap = |app: &LauncherApp,
                 renderer: &mut Renderer,
@@ -379,12 +606,18 @@ fn capture_store_screenshots(
     app.modal = Modal::QuickMenu { cursor: 2 };
     snap(app, renderer, "05-quick-menu.png")?;
 
-    // 6. About BananaOS & Website QR attribution screen
+    // 6. A-Z Quick Filter & Search screen
     app.modal = Modal::None;
+    app.screen = Screen::Search;
+    app.search_letter_idx = 0;
+    app.search_cursor = 0;
+    snap(app, renderer, "06-search-filter.png")?;
+
+    // 7. About BananaOS & Website QR attribution screen
     app.screen = Screen::AboutBanana;
     app.about_tab = 0;
     app.about_qr_github = false;
-    snap(app, renderer, "06-about-bananaos.png")?;
+    snap(app, renderer, "07-about-bananaos.png")?;
 
     Ok(())
 }
@@ -439,7 +672,100 @@ fn make_dot_tile_tex(bg: [u8; 3], dot_a: [u8; 3], dot_b: [u8; 3]) -> rl::Texture
     }
 }
 
+/// Generates a seamless 512x512 transparent Store card pattern tile (`store/pattern.png`)
+/// featuring BananaOS's stepped pixel dot-grid and subtle diamond/cartridge motifs.
+/// Designed to tile seamlessly at 128px on cartridge shells and 256px in listing headers
+/// over `color = "#F0B429"` (see `gizlet/skill/references/design.md#store-card-art`).
+fn export_store_pattern(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    const DIM: usize = 512;
+    let mut px = vec![0u8; DIM * DIM * 4];
+    let mut put = |x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
+        let idx = ((y % DIM) * DIM + (x % DIM)) * 4;
+        px[idx] = r;
+        px[idx + 1] = g;
+        px[idx + 2] = b;
+        px[idx + 3] = a;
+    };
+
+    // 1. Subtle BananaOS 16x16 stepped pixel dot-grid (dark warm umber at low alpha)
+    for y in (0..DIM).step_by(16) {
+        for x in (0..DIM).step_by(16) {
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    put(x + dx, y + dy, 0x26, 0x1b, 0x05, 34);
+                }
+            }
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    put(x + 8 + dx, y + 8 + dy, 0xff, 0xf8, 0xdc, 26);
+                }
+            }
+        }
+    }
+
+    // 2. Repeating 128x128 faint pixel cartridge / cross motif (4x4 per 512 tile => seamless)
+    for ty in (0..DIM).step_by(128) {
+        for tx in (0..DIM).step_by(128) {
+            // Subtle pixel frame outline in center of each 128x128 cell
+            let ox = tx + 44;
+            let oy = ty + 44;
+            let sz = 40usize;
+            for i in 0..sz {
+                for t in 0..4 {
+                    put(ox + i, oy + t, 0x26, 0x1b, 0x05, 38);
+                    put(ox + i, oy + sz - 4 + t, 0x26, 0x1b, 0x05, 38);
+                    put(ox + t, oy + i, 0x26, 0x1b, 0x05, 38);
+                    put(ox + sz - 4 + t, oy + i, 0x26, 0x1b, 0x05, 38);
+                }
+            }
+            // Tiny center pixel plus highlight
+            for i in 0..12 {
+                for t in 0..4 {
+                    put(ox + 14 + i, oy + 18 + t, 0xff, 0xf8, 0xdc, 42);
+                    put(ox + 18 + t, oy + 14 + i, 0xff, 0xf8, 0xdc, 42);
+                }
+            }
+            // Offset secondary pixel diamond at cell corner (wraps cleanly across 512 border)
+            let dx0 = tx + 104;
+            let dy0 = ty + 104;
+            for (rx, ry) in [
+                (8, 0),
+                (4, 4),
+                (12, 4),
+                (0, 8),
+                (16, 8),
+                (4, 12),
+                (12, 12),
+                (8, 16),
+            ] {
+                for py in 0..4 {
+                    for px_i in 0..4 {
+                        put(dx0 + rx + px_i, dy0 + ry + py, 0x26, 0x1b, 0x05, 32);
+                    }
+                }
+            }
+        }
+    }
+
+    let img = rl::Image {
+        data: px.as_mut_ptr().cast(),
+        width: DIM as i32,
+        height: DIM as i32,
+        mipmaps: 1,
+        format: rl::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+    };
+    let c = CString::new(out.to_string_lossy().as_bytes())?;
+    let ok = unsafe { rl::ExportImage(img, c.as_ptr()) };
+    if !ok {
+        return Err(format!("failed to export {}", out.display()).into());
+    }
+    Ok(())
+}
+
 fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Seamless 512x512 transparent Store card pattern tile
+    export_store_pattern(&store_dir.join("pattern.png"))?;
+
     let load_tex = |p: &Path, point: bool| -> Option<rl::Texture2D> {
         let c = CString::new(p.to_string_lossy().as_bytes()).ok()?;
         let t = unsafe { rl::LoadTexture(c.as_ptr()) };
@@ -487,18 +813,20 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
         unsafe { rl::MeasureTextEx(font, cs.as_ptr(), sz, 2.0).x }
     };
 
-    // --- 1. Store Icon (512x512 full-bleed opaque square) ---
+    // --- 1. Store Icon (512x512 full-bleed 100% opaque square, bold silhouette at 64x64) ---
+    // Use purely opaque fills/tints so every edge pixel has alpha = 255 in the exported PNG.
+    let icon_dots = make_dot_tile_tex([0x21, 0x3c, 0x40], [0x30, 0x52, 0x57], [0x1a, 0x31, 0x35]);
     let icon_rt = unsafe { rl::LoadRenderTexture(512, 512) };
     unsafe {
         rl::BeginTextureMode(icon_rt);
-        rl::ClearBackground(c_hex(0x17161c));
+        rl::ClearBackground(c_hex(0x213c40));
         rl::DrawTexturePro(
-            dot_tile,
+            icon_dots,
             rl::Rectangle {
                 x: 0.0,
                 y: 0.0,
-                width: 128.0,
-                height: 128.0,
+                width: 96.0,
+                height: 96.0,
             },
             rl::Rectangle {
                 x: 0.0,
@@ -510,27 +838,16 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
             0.0,
             c_hex(0xffffff),
         );
-        // Deep Banana teal inset panel
-        rl::DrawRectangle(28, 28, 456, 456, c_hex(0x243e41));
-        rl::DrawRectangle(34, 34, 444, 14, c_rgba(255, 255, 255, 36));
-        rl::DrawRectangle(34, 464, 444, 14, c_rgba(0, 0, 0, 95));
-        rl::DrawRectangleLinesEx(
-            rl::Rectangle {
-                x: 28.0,
-                y: 28.0,
-                width: 456.0,
-                height: 456.0,
-            },
-            6.0,
-            c_hex(0xe8e2d3),
-        );
+        // Solid opaque top sheen and bottom depth bar (edge-to-edge full bleed)
+        rl::DrawRectangle(0, 0, 512, 26, c_hex(0x32555a));
+        rl::DrawRectangle(0, 486, 512, 26, c_hex(0x16292c));
 
-        // Iconic raised Banana Yellow focus cartridge sleeve
-        let (sx, sy, sw, sh) = (96, 66, 320, 380);
-        rl::DrawRectangle(sx + 12, sy + 14, sw, sh, c_rgba(0, 0, 0, 120));
+        // Bold centered raised Banana Yellow focus cartridge sleeve (safe away from rounded corners)
+        let (sx, sy, sw, sh) = (80, 52, 352, 408);
+        rl::DrawRectangle(sx + 14, sy + 16, sw, sh, c_hex(0x122225));
         rl::DrawRectangle(sx, sy, sw, sh, c_hex(0xf0b429));
-        rl::DrawRectangle(sx + 6, sy + 6, sw - 12, 26, c_hex(0xffe68a));
-        rl::DrawRectangle(sx + 6, sy + sh - 58, sw - 12, 52, c_hex(0xc98f12));
+        rl::DrawRectangle(sx + 8, sy + 8, sw - 16, 28, c_hex(0xffe68a));
+        rl::DrawRectangle(sx + 8, sy + sh - 68, sw - 16, 60, c_hex(0xc98f12));
         rl::DrawRectangleLinesEx(
             rl::Rectangle {
                 x: sx as f32,
@@ -538,14 +855,14 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                 width: sw as f32,
                 height: sh as f32,
             },
-            8.0,
-            c_hex(0xe8e2d3),
+            10.0,
+            c_hex(0xf3eee0),
         );
 
-        // Inner dark icon socket
-        let (ix, iy, isz) = (138, 104, 236);
+        // High-contrast dark pixel socket
+        let (ix, iy, isz) = (120, 90, 272);
         rl::DrawRectangle(ix, iy, isz, isz, c_hex(0x17161c));
-        rl::DrawRectangle(ix + 6, iy + 6, isz - 12, 10, c_hex(0x3a3540));
+        rl::DrawRectangle(ix + 6, iy + 6, isz - 12, 12, c_hex(0x3a3540));
         rl::DrawRectangleLinesEx(
             rl::Rectangle {
                 x: ix as f32,
@@ -553,8 +870,8 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                 width: isz as f32,
                 height: isz as f32,
             },
-            6.0,
-            c_hex(0xe8e2d3),
+            8.0,
+            c_hex(0xf3eee0),
         );
         if let Some(b) = banana {
             rl::DrawTexturePro(
@@ -566,24 +883,27 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                     height: b.height as f32,
                 },
                 rl::Rectangle {
-                    x: 160.0,
-                    y: 126.0,
-                    width: 192.0,
-                    height: 192.0,
+                    x: 140.0,
+                    y: 110.0,
+                    width: 232.0,
+                    height: 232.0,
                 },
                 rl::Vector2 { x: 0.0, y: 0.0 },
                 0.0,
                 c_hex(0xffffff),
             );
         }
-        let stw = meas("START", 48.0);
-        draw_txt("START", 256.0 - stw * 0.5, 366.0, 48.0, c_hex(0x17161c));
+        let stw = meas("START", 56.0);
+        draw_txt("START", 256.0 - stw * 0.5, 384.0, 56.0, c_hex(0x17161c));
         rl::EndTextureMode();
     }
     export_render_texture(icon_rt, &store_dir.join("icon.png"))?;
-    unsafe { rl::UnloadRenderTexture(icon_rt) };
+    unsafe {
+        rl::UnloadRenderTexture(icon_rt);
+        rl::UnloadTexture(icon_dots);
+    }
 
-    // --- 2. Store Cover (1920x1080 16:9 key art) ---
+    // --- 2. Store Cover (1920x1080 16:9 key art — bold & readable even at 640x360) ---
     let cover_rt = unsafe { rl::LoadRenderTexture(1920, 1080) };
     unsafe {
         rl::BeginTextureMode(cover_rt);
@@ -606,26 +926,26 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
             0.0,
             c_hex(0xffffff),
         );
-        // Subtle architectural accent bands
-        rl::DrawRectangle(0, 0, 1920, 10, c_hex(0xf0b429));
-        rl::DrawRectangle(0, 1070, 1920, 10, c_hex(0x234346));
+        // Edge-to-edge architectural accent bars
+        rl::DrawRectangle(0, 0, 1920, 12, c_hex(0xf0b429));
+        rl::DrawRectangle(0, 1068, 1920, 12, c_hex(0x234346));
 
         // Deep Banana teal right-hand showcase mat
-        rl::DrawRectangle(880, 74, 968, 932, c_hex(0x1e3338));
-        rl::DrawRectangle(884, 78, 960, 10, c_rgba(255, 255, 255, 24));
-        rl::DrawRectangle(884, 992, 960, 10, c_rgba(0, 0, 0, 80));
+        rl::DrawRectangle(872, 68, 976, 944, c_hex(0x1e383d));
+        rl::DrawRectangle(876, 72, 968, 12, c_rgba(255, 255, 255, 28));
+        rl::DrawRectangle(876, 996, 968, 12, c_rgba(0, 0, 0, 85));
         rl::DrawRectangleLinesEx(
             rl::Rectangle {
-                x: 880.0,
-                y: 74.0,
-                width: 968.0,
-                height: 932.0,
+                x: 872.0,
+                y: 68.0,
+                width: 976.0,
+                height: 944.0,
             },
-            4.0,
+            5.0,
             c_hex(0x6e6878),
         );
 
-        // Left hero typography & Banana brand mark
+        // Left hero typography & Banana brand mark (large bold text only so 640x360 stays crisp!)
         let lx = 104.0f32;
         if let Some(b) = banana {
             rl::DrawTexturePro(
@@ -638,50 +958,43 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                 },
                 rl::Rectangle {
                     x: lx,
-                    y: 128.0,
-                    width: 192.0,
-                    height: 192.0,
+                    y: 120.0,
+                    width: 224.0,
+                    height: 224.0,
                 },
                 rl::Vector2 { x: 0.0, y: 0.0 },
                 0.0,
                 c_hex(0xffffff),
             );
         }
-        draw_txt("BANANA", lx, 344.0, 128.0, c_hex(0xf0b429));
-        draw_txt("STYLE", lx, 466.0, 128.0, c_hex(0xf1ede2));
-        draw_txt(
-            "PIXEL LAUNCHER FOR GIZLET OS",
-            lx + 4.0,
-            622.0,
-            38.0,
-            c_hex(0xe8e2d3),
-        );
+        draw_txt("BANANA", lx, 366.0, 148.0, c_hex(0xf0b429));
+        draw_txt("STYLE", lx, 502.0, 148.0, c_hex(0xf1ede2));
+        draw_txt("LAUNCHER", lx, 642.0, 92.0, c_hex(0xe8e2d3));
 
         // Signature two-tone progress bar
-        rl::DrawRectangle(lx as i32, 696, 680, 14, c_hex(0x2e2b33));
-        rl::DrawRectangle(lx as i32, 696, 240, 14, c_hex(0xf0b429));
-        rl::DrawRectangle(lx as i32, 696, 240, 4, c_hex(0xffe68a));
+        rl::DrawRectangle(lx as i32, 774, 672, 18, c_hex(0x2e2b33));
+        rl::DrawRectangle(lx as i32, 774, 280, 18, c_hex(0xf0b429));
+        rl::DrawRectangle(lx as i32, 774, 280, 5, c_hex(0xffe68a));
 
-        // 3 crisp feature badges
-        let badges: [(&str, u32, u32, u32); 3] = [
+        // 2 bold high-contrast badges (readable even at 640x360)
+        let badges: [(&str, u32, u32, u32); 2] = [
             ("DARK & LIGHT", 0xf0b429, 0x17161c, 0xffe68a),
             ("7 ACCENTS", 0x262219, 0xf1ede2, 0x45403d),
-            ("60 FPS", 0x262219, 0xf1ede2, 0x45403d),
         ];
         let mut bx = lx;
         for (label, bg, fg, hi) in badges {
-            let bw = meas(label, 34.0) + 46.0;
-            let bh = 66.0f32;
-            let by = 754.0f32;
+            let bw = meas(label, 42.0) + 56.0;
+            let bh = 78.0f32;
+            let by = 840.0f32;
             rl::DrawRectangle(
-                bx as i32 + 5,
-                by as i32 + 6,
+                bx as i32 + 6,
+                by as i32 + 7,
                 bw as i32,
                 bh as i32,
-                c_rgba(0, 0, 0, 120),
+                c_rgba(0, 0, 0, 125),
             );
             rl::DrawRectangle(bx as i32, by as i32, bw as i32, bh as i32, c_hex(bg));
-            rl::DrawRectangle(bx as i32 + 3, by as i32 + 3, bw as i32 - 6, 8, c_hex(hi));
+            rl::DrawRectangle(bx as i32 + 4, by as i32 + 4, bw as i32 - 8, 9, c_hex(hi));
             rl::DrawRectangleLinesEx(
                 rl::Rectangle {
                     x: bx,
@@ -689,23 +1002,16 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                     width: bw,
                     height: bh,
                 },
-                3.0,
+                4.0,
                 c_hex(0xe8e2d3),
             );
-            draw_txt(label, bx + 23.0, by + 16.0, 34.0, c_hex(fg));
-            bx += bw + 20.0;
+            draw_txt(label, bx + 28.0, by + 18.0, 42.0, c_hex(fg));
+            bx += bw + 24.0;
         }
-        draw_txt(
-            "Inspired by BananaOS  -  bananaos-cfw.dev",
-            lx + 4.0,
-            888.0,
-            30.0,
-            c_hex(0xa39d8e),
-        );
 
         // Right layered handheld screens (Light peeking behind + Dark prominent in front)
         if let Some(lt) = shot_light {
-            let (fx, fy, fw, fh) = (1244, 118, 560, 420);
+            let (fx, fy, fw, fh) = (1236, 114, 568, 426);
             rl::DrawRectangle(
                 fx - 14 + 10,
                 fy - 14 + 12,
@@ -744,8 +1050,7 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
             );
         }
         if let Some(dk) = shot_dark {
-            let (fx, fy, fw, fh) = (952, 342, 760, 570);
-            // Outer pixel handheld chassis bezel
+            let (fx, fy, fw, fh) = (944, 336, 768, 576);
             rl::DrawRectangle(
                 fx - 26 + 14,
                 fy - 26 + 16,
@@ -765,7 +1070,6 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                 5.0,
                 c_hex(0xe8e2d3),
             );
-            // Inner black screen frame
             rl::DrawRectangle(fx - 8, fy - 8, fw + 16, fh + 16, c_hex(0x0b0a0d));
             rl::DrawTexturePro(
                 dk,
@@ -785,7 +1089,6 @@ fn render_store_art(assets_dir: &Path, store_dir: &Path) -> Result<(), Box<dyn s
                 0.0,
                 c_hex(0xffffff),
             );
-            // Green handheld power LED centered below screen
             rl::DrawRectangle(fx + fw / 2 - 7, fy + fh + 16, 14, 14, c_hex(0x56bf6b));
         }
 

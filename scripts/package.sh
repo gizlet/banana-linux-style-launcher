@@ -7,7 +7,13 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 : "${GIZLET_RAYLIB_LIB:?set GIZLET_RAYLIB_LIB to the folder holding runtime 1 libraylib.so}"
 [ -f "$GIZLET_RAYLIB_LIB/libraylib.so" ] || { echo "no libraylib.so in $GIZLET_RAYLIB_LIB" >&2; exit 1; }
+python=${PYTHON:-python3}
 target=aarch64-unknown-linux-gnu
+
+# Read the version CI (or the developer) wrote into gizlet.toml so the binary's
+# in-app version tag matches both dev (`0.1.1-dev.N`) and stable (`0.1.1`) packages.
+version=$("$python" -c 'import tomllib; print(tomllib.load(open("gizlet.toml", "rb"))["version"])')
+export GIZLET_APP_VERSION="$version"
 
 zig_lib=$(zig env | sed -n -e 's/.*\.lib_dir = "\(.*\)".*/\1/p' -e 's/.*"lib_dir": *"\([^"]*\)".*/\1/p')
 inc=$zig_lib/libc/include
@@ -27,4 +33,4 @@ cp LICENSE "$stage/licenses/banana-style-launcher-MIT.txt"
 cp THIRD_PARTY.md "$stage/licenses/THIRD_PARTY.md"
 cp -R licenses/* "$stage/licenses/"
 
-"${PYTHON:-python3}" scripts/pack.py "$root" "$stage" "$root/dist"
+"$python" scripts/pack.py "$root" "$stage" "$root/dist"

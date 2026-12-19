@@ -12,7 +12,7 @@ use crate::app::{
     SEARCH_LETTERS, SETTINGS_CARDS, Screen,
 };
 use crate::host::{AppInfo, RunMode};
-use crate::i18n::{format_bytes, format_relative_time, platform_label};
+use crate::i18n::{Lang, format_bytes, format_relative_time, platform_label};
 use crate::qr::QrMatrix;
 use crate::state::ShelfKind;
 use crate::theme::{Palette, Rgba, ThemeMode, ink_on, sub_ink_on};
@@ -23,10 +23,17 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-/// Resolves the `assets/` directory across installed `.gzl` packages, `cargo run`, and dev runs.
+/// Resolves the `assets/` directory across Gizlet OS (`GIZLET_APP_DIR`),
+/// installed `.gzl` packages, `cargo run`, and dev runs.
 pub fn find_assets_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("BANANA_ASSETS_DIR").filter(|p| !p.is_empty()) {
         let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Some(app_dir) = std::env::var_os("GIZLET_APP_DIR").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(app_dir).join("assets");
         if p.is_dir() {
             return p;
         }
@@ -47,8 +54,28 @@ pub fn find_assets_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets")
 }
 
+/// Returns the responsive column count for 6-card hubs (Tools & System Settings).
+pub fn grid_cols_for_size(w: i32, h: i32) -> usize {
+    if w < h { 2 } else { 3 }
+}
+
+/// Computes responsive scale factor and centered horizontal frame bounds for any window size.
+fn layout_frame(w: f32, h: f32) -> (f32, f32, f32) {
+    let s = if w < h {
+        (w / 560.0).min(h / 560.0).clamp(0.75, 2.2)
+    } else {
+        (w / 640.0).min(h / 480.0).clamp(0.75, 2.4)
+    };
+    let pad_x = (16.0 * s).round();
+    let max_w = (h * 1.58).max(608.0 * s);
+    let content_w = (w - pad_x * 2.0).min(max_w).max(280.0);
+    let content_x = ((w - content_w) * 0.5).round();
+    (s, content_x, content_w)
+}
+
 struct FontSlot {
-    path: Option<CString>,
+    /// Raw TTF bytes loaded once into RAM so dynamic glyph atlas rebuilds never re-read SquashFS.
+    ttf_bytes: Option<Vec<u8>>,
     base_size: i32,
     chars: BTreeSet<char>,
     font: Option<rl::Font>,
@@ -56,16 +83,17 @@ struct FontSlot {
 
 impl FontSlot {
     fn new(path: Option<PathBuf>, base_size: i32, initial_seed: &str) -> Self {
-        let cpath = path
+        let ttf_bytes = path
             .filter(|p| p.is_file())
-            .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|b| !b.is_empty());
         let mut chars: BTreeSet<char> = (32u8..=126u8).map(char::from).collect();
         chars.extend([
             '·', '•', '★', '☆', '♪', '▸', '▾', '◀', '▶', '—', '…', '×', '→', '✓', '✕', '°',
         ]);
         chars.extend(initial_seed.chars().filter(|c| !c.is_control()));
         Self {
-            path: cpath,
+            ttf_bytes,
             base_size,
             chars,
             font: None,
@@ -79,14 +107,16 @@ impl FontSlot {
     }
 
     fn ensure_built(&mut self, dirty: bool) {
-        let Some(path) = &self.path else { return };
+        let Some(bytes) = &self.ttf_bytes else { return };
         if self.font.is_some() && !dirty {
             return;
         }
         let mut cps: Vec<i32> = self.chars.iter().map(|&c| c as i32).collect();
         unsafe {
-            let font = rl::LoadFontEx(
-                path.as_ptr(),
+            let font = rl::LoadFontFromMemory(
+                c".ttf".as_ptr(),
+                bytes.as_ptr(),
+                bytes.len() as i32,
                 self.base_size,
                 cps.as_mut_ptr(),
                 cps.len() as i32,
@@ -118,12 +148,20 @@ pub struct Renderer {
     cjk_dirty: bool,
     pending_glyphs: RefCell<BTreeSet<char>>,
     dot_tile: Option<(ThemeMode, rl::Texture2D)>,
+    qr_website_tex: Option<rl::Texture2D>,
+    qr_github_tex: Option<rl::Texture2D>,
     textures: HashMap<String, rl::Texture2D>,
     app_icons: HashMap<String, Option<rl::Texture2D>>,
 }
 
 impl Renderer {
     pub fn new(assets_dir: PathBuf) -> Self {
+        Self::with_initial_app(assets_dir, None)
+    }
+
+    /// Creates the renderer and pre-seeds CJK glyphs from `app` before building
+    /// the font atlas so cold startup builds the pixel CJK atlas only once.
+    pub fn with_initial_app(assets_dir: PathBuf, initial_app: Option<&LauncherApp>) -> Self {
         let latin_path = Some(assets_dir.join("fonts/PixelifySans-Medium.ttf"))
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -138,8 +176,18 @@ impl Renderer {
             });
         let mut latin = FontSlot::new(latin_path, 32, "");
         let mut cjk = FontSlot::new(cjk_path, 24, SCREEN_TITLES_ZH_SEED);
+        if let Some(app) = initial_app {
+            seed_slot_from_app(&mut cjk, app);
+        }
         latin.ensure_built(true);
         cjk.ensure_built(true);
+
+        let qr_website_tex = initial_app
+            .and_then(|a| a.qr_website.as_ref())
+            .and_then(bake_qr_texture);
+        let qr_github_tex = initial_app
+            .and_then(|a| a.qr_github.as_ref())
+            .and_then(bake_qr_texture);
 
         let mut r = Self {
             assets_dir,
@@ -148,10 +196,15 @@ impl Renderer {
             cjk_dirty: false,
             pending_glyphs: RefCell::new(BTreeSet::new()),
             dot_tile: None,
+            qr_website_tex,
+            qr_github_tex,
             textures: HashMap::new(),
             app_icons: HashMap::new(),
         };
         r.preload_ui_textures();
+        if let Some(app) = initial_app {
+            r.preload_app_icons(&app.apps);
+        }
         r
     }
 
@@ -325,38 +378,7 @@ impl Renderer {
     }
 
     fn learn_dynamic_texts(&mut self, app: &LauncherApp) {
-        let lang = app.lang();
-        let mut dirty = false;
-        for a in &app.apps {
-            dirty |= self.cjk.learn_str(&a.name);
-            if let Some(z) = &a.localized_name {
-                dirty |= self.cjk.learn_str(z);
-            }
-        }
-        for s in &app.shelves {
-            dirty |= self.cjk.learn_str(s.title(lang));
-            dirty |= self.cjk.learn_str(s.subtitle(lang));
-        }
-        for p in &app.store_picks {
-            dirty |= self.cjk.learn_str(p.display_name(lang));
-            dirty |= self.cjk.learn_str(p.display_desc(lang));
-        }
-        if let Some(np) = &app.status.now_playing {
-            dirty |= self.cjk.learn_str(&np.title);
-            dirty |= self.cjk.learn_str(&np.subtitle);
-        }
-        if let Some(t) = &app.toast {
-            dirty |= self.cjk.learn_str(&t.text);
-        }
-        for e in &app.fs_entries {
-            dirty |= self.cjk.learn_str(&e.name);
-        }
-        for s in &app.saves {
-            dirty |= self.cjk.learn_str(&s.name);
-        }
-        for j in &app.downloads {
-            dirty |= self.cjk.learn_str(&j.name);
-        }
+        let mut dirty = seed_slot_from_app(&mut self.cjk, app);
         {
             let mut pending = self.pending_glyphs.borrow_mut();
             if !pending.is_empty() {
@@ -373,16 +395,43 @@ impl Renderer {
         }
     }
 
+    fn ensure_qr_textures(&mut self, app: &LauncherApp) {
+        if self.qr_website_tex.is_none()
+            && let Some(qr) = &app.qr_website
+        {
+            self.qr_website_tex = bake_qr_texture(qr);
+        }
+        if self.qr_github_tex.is_none()
+            && let Some(qr) = &app.qr_github
+        {
+            self.qr_github_tex = bake_qr_texture(qr);
+        }
+    }
+
     /// Prepares textures & glyph atlases before `BeginDrawing()`, then renders the entire frame.
     pub fn draw_frame(&mut self, app: &LauncherApp, w: i32, h: i32) {
+        self.prepare_frame(app);
+        unsafe { rl::BeginDrawing() };
+        self.draw_scene(app, w, h);
+        unsafe { rl::EndDrawing() };
+    }
+
+    /// Uploads any newly referenced app icons, glyphs, dot tiles, and QR textures before drawing.
+    pub fn prepare_frame(&mut self, app: &LauncherApp) {
         self.preload_app_icons(&app.apps);
         self.learn_dynamic_texts(app);
+        self.ensure_qr_textures(app);
         let pal = app.palette();
-        let dot_tex = self.ensure_dot_tile(app.saved.theme, &pal);
-        let s = (w as f32 / 640.0).min(h as f32 / 480.0).max(0.75);
+        let _ = self.ensure_dot_tile(app.saved.theme, &pal);
+    }
+
+    /// Draws the active UI scene into the currently bound framebuffer (screen or RenderTexture2D).
+    pub fn draw_scene(&self, app: &LauncherApp, w: i32, h: i32) {
+        let pal = app.palette();
+        let dot_tex = self.dot_tile.map(|(_, t)| t);
+        let (s, frame_x, frame_w) = layout_frame(w as f32, h as f32);
 
         unsafe {
-            rl::BeginDrawing();
             rl::ClearBackground(pal.screen_bg.to_rl());
         }
 
@@ -429,32 +478,47 @@ impl Renderer {
             pal.screen_frame,
         );
 
-        // 2. Top BananaOS status bar
+        // 2. Top BananaOS status bar (spanned cleanly across centered frame)
         let status_h = (32.0 * s).round();
-        self.draw_status_bar(app, &pal, w as f32, status_h, s);
+        self.draw_status_bar(app, &pal, frame_x, frame_w, status_h, s);
 
         // 3. Active main screen
         let content_y = status_h + (2.0 * s).round();
         let content_h = h as f32 - content_y;
         match app.screen {
-            Screen::Home => self.draw_home(app, &pal, w as f32, content_y, content_h, s),
-            Screen::Library => self.draw_library(app, &pal, w as f32, content_y, content_h, s),
-            Screen::StorePicks => {
-                self.draw_store_picks(app, &pal, w as f32, content_y, content_h, s)
+            Screen::SetupGuide => {
+                self.draw_setup_guide(app, &pal, frame_x, frame_w, content_y, content_h, s)
             }
-            Screen::Search => self.draw_search(app, &pal, w as f32, content_y, content_h, s),
-            Screen::Tools => self.draw_tools_grid(app, &pal, w as f32, content_y, content_h, s),
-            Screen::Files => self.draw_files(app, &pal, w as f32, content_y, content_h, s),
-            Screen::Saves => self.draw_saves(app, &pal, w as f32, content_y, content_h, s),
-            Screen::Storage => self.draw_storage(app, &pal, w as f32, content_y, content_h, s),
-            Screen::Downloads => self.draw_downloads(app, &pal, w as f32, content_y, content_h, s),
+            Screen::Home => self.draw_home(app, &pal, frame_x, frame_w, content_y, content_h, s),
+            Screen::Library => {
+                self.draw_library(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
+            Screen::StorePicks => {
+                self.draw_store_picks(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
+            Screen::Search => {
+                self.draw_search(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
+            Screen::Tools => {
+                self.draw_tools_grid(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
+            Screen::Files => self.draw_files(app, &pal, frame_x, frame_w, content_y, content_h, s),
+            Screen::Saves => self.draw_saves(app, &pal, frame_x, frame_w, content_y, content_h, s),
+            Screen::Storage => {
+                self.draw_storage(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
+            Screen::Downloads => {
+                self.draw_downloads(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
             Screen::NowPlaying => {
-                self.draw_now_playing(app, &pal, w as f32, content_y, content_h, s)
+                self.draw_now_playing(app, &pal, frame_x, frame_w, content_y, content_h, s)
             }
             Screen::SettingsGrid => {
-                self.draw_settings_grid(app, &pal, w as f32, content_y, content_h, s)
+                self.draw_settings_grid(app, &pal, frame_x, frame_w, content_y, content_h, s)
             }
-            Screen::AboutBanana => self.draw_about(app, &pal, w as f32, content_y, content_h, s),
+            Screen::AboutBanana => {
+                self.draw_about(app, &pal, frame_x, frame_w, content_y, content_h, s)
+            }
         }
 
         // 4. Overlays / Modals
@@ -480,131 +544,27 @@ impl Renderer {
                 toast.is_error,
             );
         }
-
-        unsafe {
-            rl::EndDrawing();
-        }
     }
 
-    fn draw_status_bar(&self, app: &LauncherApp, pal: &Palette, w: f32, h: f32, s: f32) {
-        let mut x = (16.0 * s).round();
+    fn draw_status_bar(
+        &self,
+        app: &LauncherApp,
+        pal: &Palette,
+        left_x: f32,
+        w: f32,
+        h: f32,
+        s: f32,
+    ) {
+        let mut x = left_x;
         let mid_y = h * 0.54;
         let font_sm = (14.0 * s).round();
+        let right_edge = left_x + w;
 
-        // Wi-Fi / Network indicator
-        if let Some(&wifi) = self.textures.get("chrome:wifi@1x") {
-            let iw = (16.0 * s).round();
-            let tint = if app.status.network_online {
-                pal.ink
-            } else {
-                pal.muted.with_alpha(0.45)
-            };
-            draw_tex(wifi, x, mid_y - iw * 0.5, iw, iw, tint);
-            x += iw + (7.0 * s).round();
-        }
-
-        // Battery percentage + icon
-        if app.host.hello().profile.battery_percent
-            && let Some(pct) = app.status.battery_percent
-        {
-            let btxt = if app.status.battery_charging {
-                format!("{pct}%+")
-            } else {
-                format!("{pct}%")
-            };
-            self.draw_text(&btxt, x, mid_y - font_sm * 0.5, font_sm, pal.ink);
-            x += self.measure(&btxt, font_sm) + (5.0 * s).round();
-        }
-        // Pixel battery glyph
-        let bw = (20.0 * s).round();
-        let bh = (11.0 * s).round();
-        let by = mid_y - bh * 0.5;
-        draw_rect_outline(x, by, bw, bh, (1.5 * s).max(1.0), pal.ink);
-        draw_rect(
-            x + bw,
-            by + bh * 0.28,
-            (2.0 * s).max(1.0),
-            bh * 0.44,
-            pal.ink,
-        );
-        let pct_f = app.status.battery_percent.unwrap_or(50) as f32 / 100.0;
-        let fill_col = if app.status.battery_charging {
-            pal.green
-        } else if pct_f < 0.2 {
-            pal.red
-        } else {
-            pal.ink
-        };
-        let pad_b = (2.0 * s).max(1.0);
-        draw_rect(
-            x + pad_b,
-            by + pad_b,
-            ((bw - pad_b * 2.0) * pct_f).max(2.0),
-            bh - pad_b * 2.0,
-            fill_col,
-        );
-        x += bw + (12.0 * s).round();
-
-        // Signature dark brand chip: `[🍌 BANANA STYLE]`
-        let chip_h = (22.0 * s).round();
-        let chip_y = mid_y - chip_h * 0.5;
-        let banana_w = self.measure("BANANA", font_sm);
-        let style_w = self.measure("STYLE", font_sm);
-        let ico_sz = (15.0 * s).round();
-        let chip_w = ico_sz + banana_w + style_w + (20.0 * s).round();
-        draw_pixel_box(
-            x,
-            chip_y,
-            chip_w,
-            chip_h,
-            pal.brand_bg,
-            pal.rule,
-            pal.brand_bg,
-            pal.shade,
-            (1.0 * s).max(1.0),
-            false,
-        );
-        if let Some(&bico) = self.textures.get("chrome:banana-16") {
-            draw_tex(
-                bico,
-                x + (6.0 * s).round(),
-                mid_y - ico_sz * 0.5,
-                ico_sz,
-                ico_sz,
-                Rgba::rgb(255, 255, 255),
-            );
-        }
-        let tx = x + (10.0 * s).round() + ico_sz;
-        self.draw_text(
-            "BANANA",
-            tx,
-            mid_y - font_sm * 0.5,
-            font_sm,
-            pal.accent.base,
-        );
-        self.draw_text(
-            "STYLE",
-            tx + banana_w + (3.0 * s).round(),
-            mid_y - font_sm * 0.5,
-            font_sm,
-            Rgba::hex(0xf1ede2),
-        );
-        x += chip_w + (8.0 * s).round();
-
-        // Mode / Version tag
-        let tag = if app.host.mode() == RunMode::Preview {
-            "PREVIEW"
-        } else if app.host.kids_mode() {
-            "KIDS"
-        } else {
-            concat!("v", env!("CARGO_PKG_VERSION"))
-        };
-        self.draw_text(tag, x, mid_y - font_sm * 0.5, font_sm * 0.9, pal.muted);
-
-        // Right side: clock + audio/download indicators
-        let clock = format_local_clock(app.host.hello().profile.clock_24h);
+        // Right side first so left side never collides on narrow/portrait displays.
+        let compact_clock = w < 480.0 * s;
+        let clock = format_local_clock(app.host.hello().profile.clock_24h, compact_clock);
         let cw = self.measure(&clock, font_sm);
-        let mut rx = w - (16.0 * s).round() - cw;
+        let mut rx = right_edge - cw;
         self.draw_text(&clock, rx, mid_y - font_sm * 0.5, font_sm, pal.ink);
 
         if app.status.now_playing.as_ref().is_some_and(|n| n.playing) || app.other_audio {
@@ -633,26 +593,384 @@ impl Renderer {
                 ink_on(pal.accent.base),
             );
         }
+
+        // Wi-Fi + Battery indicators (omitted in Setup mode where status.read is unavailable)
+        if !app.host.is_unconnected() {
+            if let Some(&wifi) = self.textures.get("chrome:wifi@1x") {
+                let iw = (16.0 * s).round();
+                let tint = if app.status.network_online {
+                    pal.ink
+                } else {
+                    pal.muted.with_alpha(0.45)
+                };
+                draw_tex(wifi, x, mid_y - iw * 0.5, iw, iw, tint);
+                x += iw + (7.0 * s).round();
+            }
+
+            if app.host.hello().profile.battery_percent
+                && let Some(pct) = app.status.battery_percent
+            {
+                let btxt = if app.status.battery_charging {
+                    format!("{pct}%+")
+                } else {
+                    format!("{pct}%")
+                };
+                self.draw_text(&btxt, x, mid_y - font_sm * 0.5, font_sm, pal.ink);
+                x += self.measure(&btxt, font_sm) + (5.0 * s).round();
+            }
+            let bw = (20.0 * s).round();
+            let bh = (11.0 * s).round();
+            let by = mid_y - bh * 0.5;
+            draw_rect_outline(x, by, bw, bh, (1.5 * s).max(1.0), pal.ink);
+            draw_rect(
+                x + bw,
+                by + bh * 0.28,
+                (2.0 * s).max(1.0),
+                bh * 0.44,
+                pal.ink,
+            );
+            let pct_f = app.status.battery_percent.unwrap_or(50) as f32 / 100.0;
+            let fill_col = if app.status.battery_charging {
+                pal.green
+            } else if pct_f < 0.2 {
+                pal.red
+            } else {
+                pal.ink
+            };
+            let pad_b = (2.0 * s).max(1.0);
+            draw_rect(
+                x + pad_b,
+                by + pad_b,
+                ((bw - pad_b * 2.0) * pct_f).max(2.0),
+                bh - pad_b * 2.0,
+                fill_col,
+            );
+            x += bw + (12.0 * s).round();
+        }
+
+        // Signature dark brand chip: `[🍌 BANANA STYLE]`
+        let chip_h = (22.0 * s).round();
+        let chip_y = mid_y - chip_h * 0.5;
+        let banana_w = self.measure("BANANA", font_sm);
+        let style_w = self.measure("STYLE", font_sm);
+        let ico_sz = (15.0 * s).round();
+        let show_style = x + ico_sz + banana_w + style_w + (28.0 * s).round() < rx;
+        let chip_w = ico_sz
+            + banana_w
+            + if show_style {
+                style_w + (20.0 * s).round()
+            } else {
+                (16.0 * s).round()
+            };
+        if x + chip_w + (6.0 * s).round() < rx {
+            draw_pixel_box(
+                x,
+                chip_y,
+                chip_w,
+                chip_h,
+                pal.brand_bg,
+                pal.rule,
+                pal.brand_bg,
+                pal.shade,
+                (1.0 * s).max(1.0),
+                false,
+            );
+            if let Some(&bico) = self.textures.get("chrome:banana-16") {
+                draw_tex(
+                    bico,
+                    x + (6.0 * s).round(),
+                    mid_y - ico_sz * 0.5,
+                    ico_sz,
+                    ico_sz,
+                    Rgba::rgb(255, 255, 255),
+                );
+            }
+            let tx = x + (10.0 * s).round() + ico_sz;
+            self.draw_text(
+                "BANANA",
+                tx,
+                mid_y - font_sm * 0.5,
+                font_sm,
+                pal.accent.base,
+            );
+            if show_style {
+                self.draw_text(
+                    "STYLE",
+                    tx + banana_w + (3.0 * s).round(),
+                    mid_y - font_sm * 0.5,
+                    font_sm,
+                    Rgba::hex(0xf1ede2),
+                );
+            }
+            x += chip_w + (8.0 * s).round();
+        }
+
+        // Mode / Version tag (shown only when there is clean breathing room before right cluster)
+        let tag = match app.host.mode() {
+            RunMode::Setup => "SETUP",
+            RunMode::Preview => "PREVIEW",
+            _ if app.host.kids_mode() => "KIDS",
+            _ => concat!("v", env!("BANANA_APP_VERSION")),
+        };
+        let tag_w = self.measure(tag, font_sm * 0.9);
+        if x + tag_w + (10.0 * s).round() < rx {
+            self.draw_text(tag, x, mid_y - font_sm * 0.5, font_sm * 0.9, pal.muted);
+        }
     }
 
-    fn draw_home(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_setup_guide(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
+        let footer_h = (36.0 * s).round();
+        let body_h = (avail_h - footer_h - (8.0 * s).round()).max(220.0 * s);
+        let sheet_bg = pal.sheet_fill(pal.accent.base);
+        draw_hero_sheet(left_x, top_y, w, body_h, sheet_bg, pal, s);
+
+        let pad = (18.0 * s).round();
+        let ix = left_x + pad;
+        let iw = w - pad * 2.0;
+        let mut y = top_y + (16.0 * s).round();
+
+        // Header with Banana sprite + headline
+        let ico_sz = (44.0 * s).round();
+        draw_icon_badge(ix, y, ico_sz, pal, s);
+        if let Some(&bico) = self.textures.get("chrome:banana-48") {
+            draw_tex(
+                bico,
+                ix + ico_sz * 0.14,
+                y + ico_sz * 0.14,
+                ico_sz * 0.72,
+                ico_sz * 0.72,
+                Rgba::rgb(255, 255, 255),
+            );
+        }
+        let hx = ix + ico_sz + (14.0 * s).round();
+        let hw = iw - ico_sz - (14.0 * s).round();
+        let heading = lang.t(
+            "Set as Your Gizlet OS Home Screen",
+            "设为质子 OS 默认主屏启动器",
+        );
+        self.draw_text(
+            &self.fit(heading, hw, (18.0 * s).round()),
+            hx,
+            y + (2.0 * s).round(),
+            (18.0 * s).round(),
+            pal.ink,
+        );
+        let sub = lang.t(
+            "Custom launchers need permissions from Gizlet OS before reading apps and status.",
+            "自定义启动器需要先在系统详情页授权，或设为默认主屏后才能读取应用与设备状态。",
+        );
+        self.draw_wrapped(
+            sub,
+            hx,
+            y + (24.0 * s).round(),
+            hw,
+            (11.5 * s).round(),
+            2,
+            pal.muted,
+        );
+        y += ico_sz + (14.0 * s).round();
+
+        // 3 clear numbered setup step cards
+        let steps = [
+            (
+                "1",
+                lang.t("Return to Built-in Launcher", "返回系统默认主屏"),
+                lang.t(
+                    "Press B or A now to exit cleanly back to Gizlet OS.",
+                    "按 B 或 A 键退出本引导页，回到质子 OS 主页。",
+                ),
+            ),
+            (
+                "2",
+                lang.t("Open App Details (Press Y)", "打开应用详情（按 Y 键）"),
+                lang.t(
+                    "Highlight Banana Style Launcher in Apps and press Y.",
+                    "在「应用」中选中「香蕉像素启动器」，按 Y 打开详情页。",
+                ),
+            ),
+            (
+                "3",
+                lang.t(
+                    "Choose Set as Home Launcher",
+                    "选择「设为默认主屏」或「试用预览」",
+                ),
+                lang.t(
+                    "Select Set as home launcher (or Try it for read-only preview).",
+                    "选择「设为默认主屏」（或「试用」只读预览），即可进入完整启动器。",
+                ),
+            ),
+        ];
+
+        let swatch_h = (44.0 * s).round();
+        let diag_h = if app.host.unconnected_reason().is_some() {
+            (22.0 * s).round()
+        } else {
+            0.0
+        };
+        let steps_avail =
+            (top_y + body_h - y - swatch_h - diag_h - (20.0 * s).round()).max(114.0 * s);
+        let gap = (6.0 * s).round();
+        let card_h = ((steps_avail - gap * 2.0) / 3.0).clamp(38.0 * s, 56.0 * s);
+
+        for (num, title, desc) in steps {
+            draw_pixel_box(
+                ix,
+                y,
+                iw,
+                card_h,
+                pal.panel_body,
+                pal.edge,
+                pal.panel_band,
+                pal.shade,
+                (1.5 * s).max(1.0),
+                false,
+            );
+            let badge_sz = (24.0 * s).round().min(card_h - (10.0 * s).round());
+            let bx = ix + (10.0 * s).round();
+            let by = y + (card_h - badge_sz) * 0.5;
+            draw_rect(bx, by, badge_sz, badge_sz, pal.accent.base);
+            draw_rect_outline(bx, by, badge_sz, badge_sz, 1.0, pal.edge);
+            self.draw_text_centered(
+                num,
+                bx + badge_sz * 0.5,
+                by + (badge_sz - (13.0 * s).round()) * 0.45,
+                (13.0 * s).round(),
+                ink_on(pal.accent.base),
+            );
+
+            let tx = bx + badge_sz + (12.0 * s).round();
+            let tw = iw - (tx - ix) - (10.0 * s).round();
+            let t_sz = (13.5 * s).round();
+            let d_sz = (11.0 * s).round();
+            self.draw_text(
+                &self.fit(title, tw, t_sz),
+                tx,
+                y + (card_h * 0.14).round(),
+                t_sz,
+                pal.ink,
+            );
+            self.draw_text(
+                &self.fit(desc, tw, d_sz),
+                tx,
+                y + (card_h * 0.54).round(),
+                d_sz,
+                pal.muted,
+            );
+            y += card_h + gap;
+        }
+
+        if let Some(reason) = app.host.unconnected_reason() {
+            let line = self.fit(&format!("Host socket: {reason}"), iw, (10.5 * s).round());
+            self.draw_text(
+                &line,
+                ix,
+                y + (2.0 * s).round(),
+                (10.5 * s).round(),
+                pal.red,
+            );
+        }
+
+        // Live Theme & 7-Accent Preview bar (changes persist to GIZLET_SAVE_DIR!)
+        let sw_y = top_y + body_h - swatch_h - (12.0 * s).round();
+        draw_pixel_box(
+            ix,
+            sw_y,
+            iw,
+            swatch_h,
+            pal.panel_body,
+            pal.rule,
+            pal.panel_band,
+            pal.shade,
+            1.0,
+            false,
+        );
+        let theme_lbl = match (app.saved.theme, lang) {
+            (ThemeMode::Dark, Lang::En) => "Preview Theme: Dark  |  Saved for Home",
+            (ThemeMode::Light, Lang::En) => "Preview Theme: Light  |  Saved for Home",
+            (ThemeMode::Dark, Lang::ZhCn) => "当前偏好：香蕉暗色 · 将自动保存至主屏",
+            (ThemeMode::Light, Lang::ZhCn) => "当前偏好：香蕉浅色 · 将自动保存至主屏",
+        };
+        let sw_sz = (18.0 * s).round();
+        let sw_gap = (6.0 * s).round();
+        let swatches_w = 7.0 * sw_sz + 6.0 * sw_gap;
+        let lbl_max = (iw - swatches_w - (30.0 * s).round()).max(80.0);
+        self.draw_text(
+            &self.fit(theme_lbl, lbl_max, (12.0 * s).round()),
+            ix + (10.0 * s).round(),
+            sw_y + (swatch_h - (12.0 * s).round()) * 0.48,
+            (12.0 * s).round(),
+            pal.ink,
+        );
+        let mut sx = ix + iw - (10.0 * s).round() - swatches_w;
+        let sy = sw_y + (swatch_h - sw_sz) * 0.5;
+        for accent in crate::theme::AccentId::ALL {
+            let a_col = crate::theme::Palette::build(app.saved.theme, accent)
+                .accent
+                .base;
+            let active = accent == app.saved.accent;
+            draw_rect(sx, sy, sw_sz, sw_sz, a_col);
+            draw_rect_outline(
+                sx,
+                sy,
+                sw_sz,
+                sw_sz,
+                if active { (2.5 * s).max(2.0) } else { 1.0 },
+                if active { pal.edge } else { pal.rule },
+            );
+            sx += sw_sz + sw_gap;
+        }
+
+        let footer_y = top_y + avail_h - footer_h;
+        let theme_hint = match app.saved.theme {
+            ThemeMode::Dark => lang.t("Light", "浅色"),
+            ThemeMode::Light => lang.t("Dark", "暗色"),
+        };
+        self.draw_keycap_footer(
+            pal,
+            left_x,
+            footer_y,
+            w,
+            s,
+            &[
+                ("B", lang.t("Exit", "返回系统"), false),
+                ("Y", theme_hint, false),
+                ("L/R", lang.t("Accent", "强调色"), false),
+                ("X", lang.t("About", "关于"), false),
+                ("START", lang.t("Menu", "菜单"), false),
+            ],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_home(
+        &self,
+        app: &LauncherApp,
+        pal: &Palette,
+        left_x: f32,
+        w: f32,
+        top_y: f32,
+        avail_h: f32,
+        s: f32,
+    ) {
+        let lang = app.lang();
         let footer_h = (36.0 * s).round();
         let prog_h = (16.0 * s).round();
         let dock_h = (158.0 * s).round();
         let hero_h =
             (avail_h - footer_h - prog_h - dock_h - (16.0 * s).round()).max((138.0 * s).round());
-        let hero_x = pad_x;
-        let hero_w = w - pad_x * 2.0;
+        let hero_x = left_x;
+        let hero_w = w;
 
         let Some(shelf) = app.current_shelf() else {
             return;
@@ -663,7 +981,9 @@ impl Renderer {
         draw_hero_sheet(hero_x, top_y, hero_w, hero_h, sheet_bg, pal, s);
 
         let cx = hero_x + hero_w * 0.5;
-        let pill_w = (hero_w * 0.62).min(380.0 * s);
+        let pill_w = (hero_w * 0.72)
+            .clamp(240.0 * s, 420.0 * s)
+            .min(hero_w - (24.0 * s).round());
         let pill_h = (40.0 * s).round();
         let pill_x = cx - pill_w * 0.5;
         let pill_y = top_y + hero_h - pill_h - (12.0 * s).round();
@@ -735,7 +1055,7 @@ impl Renderer {
                 )
             }
         };
-        let col_gap = (104.0 * s).round();
+        let col_gap = (hero_w * 0.22).clamp(84.0 * s, 128.0 * s).round();
         for (idx, (val, lbl)) in [(v1, l1), (v2, l2), (v3, l3)].iter().enumerate() {
             let col_x = cx + (idx as f32 - 1.0) * col_gap;
             self.draw_text_centered(val, col_x, stats_y, num_sz, pal.ink);
@@ -795,8 +1115,9 @@ impl Renderer {
                 (10.0 * s).round(),
                 pal.accent_text(),
             );
+            let url_line = self.fit("bananaos-cfw.dev  |  GitHub", max_tw, (13.0 * s).round());
             self.draw_text(
-                "bananaos-cfw.dev  ·  GitHub",
+                &url_line,
                 text_x,
                 pill_y + (19.0 * s).round(),
                 (13.0 * s).round(),
@@ -810,14 +1131,14 @@ impl Renderer {
                 draw_tex(mico, art_x, art_y, art_sz, art_sz, Rgba::rgb(255, 255, 255));
             }
             self.draw_text(
-                lang.t("NOW PLAYING  ·  PRESS X", "正在后台播放 · 按 X 切回"),
+                lang.t("NOW PLAYING  |  PRESS X", "正在后台播放 · 按 X 切回"),
                 text_x,
                 pill_y + (5.0 * s).round(),
                 (10.0 * s).round(),
                 pal.accent_text(),
             );
             let title = self.fit(
-                &format!("{} — {}", np.title, np.subtitle),
+                &format!("{} - {}", np.title, np.subtitle),
                 max_tw,
                 (13.0 * s).round(),
             );
@@ -879,24 +1200,16 @@ impl Renderer {
         } else {
             ""
         };
-        self.draw_lr_header(
-            pal,
-            pad_x,
-            dock_y,
-            w - pad_x * 2.0,
-            prev_title,
-            next_title,
-            s,
-        );
+        self.draw_lr_header(pal, hero_x, dock_y, hero_w, prev_title, next_title, s);
 
         let bubble_y = dock_y + (20.0 * s).round();
         let bubble_h = (52.0 * s).round();
-        let bubble_w = (w - pad_x * 2.0).min(460.0 * s);
+        let bubble_w = hero_w.min(480.0 * s);
+        let sep = lang.t(" | ", " · ");
         let count_sub = match &shelf.kind {
-            ShelfKind::AboutBanana => shelf.subtitle(lang).to_string(),
-            ShelfKind::Tools => shelf.subtitle(lang).to_string(),
+            ShelfKind::AboutBanana | ShelfKind::Tools => shelf.subtitle(lang).to_string(),
             ShelfKind::StorePicks => format!(
-                "{} · {}",
+                "{}{sep}{}",
                 shelf.subtitle(lang),
                 if app.store_loaded {
                     format!("{} {}", app.store_picks.len(), lang.t("apps", "款"))
@@ -905,7 +1218,7 @@ impl Renderer {
                 }
             ),
             _ => format!(
-                "{} · {} {}",
+                "{}{sep}{} {}",
                 shelf.subtitle(lang),
                 shelf.app_indices.len(),
                 lang.t("items", "项")
@@ -913,7 +1226,7 @@ impl Renderer {
         };
         self.draw_speech_bubble(
             pal,
-            (w - bubble_w) * 0.5,
+            hero_x + (hero_w - bubble_w) * 0.5,
             bubble_y,
             bubble_w,
             bubble_h,
@@ -922,12 +1235,13 @@ impl Renderer {
             s,
         );
 
-        // 5-slot icon carousel track with raised Banana Yellow START focus frame
+        // Adaptive 3 / 5 / 7-slot icon carousel track with raised Banana Yellow START focus frame
         let track_y = bubble_y + bubble_h + (18.0 * s).round();
         let scroll = app.shelf_scroll_pos();
         self.draw_slot_carousel(
             pal,
-            w,
+            hero_x,
+            hero_w,
             track_y,
             s,
             app.shelves.len(),
@@ -943,9 +1257,9 @@ impl Renderer {
         let prog_y = top_y + avail_h - footer_h - prog_h - (2.0 * s).round();
         self.draw_progress_rail(
             pal,
-            pad_x,
+            hero_x,
             prog_y,
-            w - pad_x * 2.0,
+            hero_w,
             app.shelf_idx,
             app.shelves.len(),
             s,
@@ -961,53 +1275,97 @@ impl Renderer {
             ThemeMode::Dark => lang.t("Light", "浅色"),
             ThemeMode::Light => lang.t("Dark", "暗色"),
         };
-        self.draw_keycap_footer(
-            pal,
-            pad_x,
-            footer_y,
-            w - pad_x * 2.0,
-            s,
-            &[
-                ("Y", theme_hint, false),
-                ("SELECT", lang.t("Search", "搜索"), false),
-                ("START", lang.t("Menu", "菜单"), false),
-                ("X", x_hint, false),
-            ],
-        );
+        if matches!(app.host.mode(), RunMode::Preview | RunMode::App) {
+            self.draw_keycap_footer(
+                pal,
+                hero_x,
+                footer_y,
+                hero_w,
+                s,
+                &[
+                    ("B", lang.t("Exit", "返回"), false),
+                    ("Y", theme_hint, false),
+                    ("SELECT", lang.t("Search", "搜索"), false),
+                    ("START", lang.t("Menu", "菜单"), false),
+                ],
+            );
+        } else {
+            self.draw_keycap_footer(
+                pal,
+                hero_x,
+                footer_y,
+                hero_w,
+                s,
+                &[
+                    ("Y", theme_hint, false),
+                    ("SELECT", lang.t("Search", "搜索"), false),
+                    ("START", lang.t("Menu", "菜单"), false),
+                    ("X", x_hint, false),
+                ],
+            );
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_library(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
         let footer_h = (36.0 * s).round();
         let prog_h = (16.0 * s).round();
         let dock_h = (158.0 * s).round();
         let hero_h =
             (avail_h - footer_h - prog_h - dock_h - (16.0 * s).round()).max((138.0 * s).round());
-        let hero_w = w - pad_x * 2.0;
+        let hero_w = w;
 
         let Some(shelf) = app.current_shelf() else {
             return;
         };
         let sheet_bg = pal.sheet_fill(shelf.tint);
-        draw_hero_sheet(pad_x, top_y, hero_w, hero_h, sheet_bg, pal, s);
+        draw_hero_sheet(left_x, top_y, hero_w, hero_h, sheet_bg, pal, s);
 
         let is_fav = app
             .current_lib_app()
             .is_some_and(|(_, a)| app.saved.favorites.contains(&a.id));
 
         if let Some((_, item)) = app.current_lib_app() {
-            let art_sz = (hero_h - (30.0 * s).round()).clamp(84.0 * s, 140.0 * s);
-            let art_x = pad_x + (20.0 * s).round();
-            let art_y = top_y + (hero_h - art_sz) * 0.5;
+            let portrait_stack = hero_h > hero_w * 0.78 && hero_h > 210.0 * s;
+            let (art_sz, art_x, art_y, info_x, info_w, mut iy) = if portrait_stack {
+                let sz = (hero_h * 0.36).clamp(76.0 * s, 128.0 * s).round();
+                let ax = left_x + (hero_w - sz) * 0.5;
+                let ay = top_y + (16.0 * s).round();
+                (
+                    sz,
+                    ax,
+                    ay,
+                    left_x + (18.0 * s).round(),
+                    hero_w - (36.0 * s).round(),
+                    ay + sz + (14.0 * s).round(),
+                )
+            } else {
+                let sz = (hero_h - (30.0 * s).round())
+                    .clamp(84.0 * s, 148.0 * s)
+                    .round();
+                let ax = left_x + (20.0 * s).round();
+                let ay = top_y + (hero_h - sz) * 0.5;
+                let ix = ax + sz + (20.0 * s).round();
+                (
+                    sz,
+                    ax,
+                    ay,
+                    ix,
+                    left_x + hero_w - ix - (16.0 * s).round(),
+                    ay.max(top_y + (16.0 * s).round()),
+                )
+            };
+
             // Subtle BananaOS floor shadow + framed cover box
             draw_rect(
                 art_x + (3.0 * s).round(),
@@ -1037,19 +1395,16 @@ impl Renderer {
                 }
             }
 
-            let info_x = art_x + art_sz + (20.0 * s).round();
-            let info_w = pad_x + hero_w - info_x - (16.0 * s).round();
             let title_sz = (20.0 * s).round();
             let sub_sz = (12.5 * s).round();
             let title = self.fit(item.display_name(lang), info_w, title_sz);
-            let mut iy = top_y + (16.0 * s).round();
             self.draw_text(&title, info_x, iy, title_sz, pal.ink);
             iy += title_sz + (5.0 * s).round();
 
             let plat = platform_label(&item.platform, lang);
+            let sep = lang.t("  |  ", "  ·  ");
             let meta = format!(
-                "{}  ·  v{}",
-                plat,
+                "{plat}{sep}v{}",
                 if item.version.is_empty() {
                     "1.0"
                 } else {
@@ -1102,71 +1457,79 @@ impl Renderer {
             iy += (36.0 * s).round();
 
             // Badges row (FAV, UPDATE, RUNNING, BG AUDIO)
-            let mut bx = info_x;
-            let bh = (18.0 * s).round();
-            if is_fav {
-                bx += self.draw_badge(
-                    bx,
-                    iy,
-                    bh,
-                    lang.t("★ FAV", "★ 已收藏"),
-                    pal.fav_body,
-                    pal.fav_border,
-                    pal.fav_ink,
-                    s,
-                ) + (6.0 * s).round();
-            }
-            if item.has_update {
-                bx += self.draw_badge(
-                    bx,
-                    iy,
-                    bh,
-                    lang.t("UPDATE", "有更新"),
-                    pal.accent.base,
-                    pal.edge,
-                    ink_on(pal.accent.base),
-                    s,
-                ) + (6.0 * s).round();
-            }
-            if item.running {
-                bx += self.draw_badge(
-                    bx,
-                    iy,
-                    bh,
-                    lang.t("RUNNING", "运行中"),
-                    pal.green,
-                    pal.edge,
-                    ink_on(pal.green),
-                    s,
-                ) + (6.0 * s).round();
-            }
-            if item.supports_background_audio() {
-                self.draw_badge(
-                    bx,
-                    iy,
-                    bh,
-                    lang.t("♪ BG AUDIO", "♪ 后台音频"),
-                    pal.chip_body,
-                    pal.rule,
-                    pal.ink,
-                    s,
-                );
+            if iy + (20.0 * s).round() < top_y + hero_h - (6.0 * s).round() {
+                let mut bx = info_x;
+                let bh = (18.0 * s).round();
+                if is_fav {
+                    bx += self.draw_badge(
+                        bx,
+                        iy,
+                        bh,
+                        lang.t("* FAV", "★ 已收藏"),
+                        pal.fav_body,
+                        pal.fav_border,
+                        pal.fav_ink,
+                        s,
+                    ) + (6.0 * s).round();
+                }
+                if item.has_update {
+                    bx += self.draw_badge(
+                        bx,
+                        iy,
+                        bh,
+                        lang.t("UPDATE", "有更新"),
+                        pal.accent.base,
+                        pal.edge,
+                        ink_on(pal.accent.base),
+                        s,
+                    ) + (6.0 * s).round();
+                }
+                if item.running {
+                    bx += self.draw_badge(
+                        bx,
+                        iy,
+                        bh,
+                        lang.t("RUNNING", "运行中"),
+                        pal.green,
+                        pal.edge,
+                        ink_on(pal.green),
+                        s,
+                    ) + (6.0 * s).round();
+                }
+                if item.supports_background_audio() {
+                    self.draw_badge(
+                        bx,
+                        iy,
+                        bh,
+                        lang.t("BG AUDIO", "♪ 后台音频"),
+                        pal.chip_body,
+                        pal.rule,
+                        pal.ink,
+                        s,
+                    );
+                }
             }
         } else {
             let cy = top_y + hero_h * 0.44;
+            let cx = left_x + hero_w * 0.5;
             self.draw_text_centered(
                 lang.t("No items on this shelf yet", "该货架暂时为空"),
-                w * 0.5,
+                cx,
                 cy,
                 (18.0 * s).round(),
                 pal.ink,
             );
-            self.draw_text_centered(
+            let hint = self.fit(
                 lang.t(
                     "Press Y on any app to add to Favorites, or browse Gizlet Store",
                     "在任意应用上按 Y 键加入收藏，或前往 Gizlet 商店安装",
                 ),
-                w * 0.5,
+                hero_w - (32.0 * s).round(),
+                (12.5 * s).round(),
+            );
+            self.draw_text_centered(
+                &hint,
+                cx,
                 cy + (26.0 * s).round(),
                 (12.5 * s).round(),
                 pal.muted,
@@ -1188,16 +1551,17 @@ impl Renderer {
         } else {
             ""
         };
-        self.draw_lr_header(pal, pad_x, dock_y, hero_w, prev_name, next_name, s);
+        self.draw_lr_header(pal, left_x, dock_y, hero_w, prev_name, next_name, s);
 
         let bubble_y = dock_y + (20.0 * s).round();
         let bubble_h = (52.0 * s).round();
-        let bubble_w = hero_w.min(460.0 * s);
+        let bubble_w = hero_w.min(480.0 * s);
+        let sep = lang.t("  |  ", "  ·  ");
         let (btitle, bsub) = if let Some((_, item)) = app.current_lib_app() {
             (
                 item.display_name(lang).to_string(),
                 format!(
-                    "{}  ·  {}",
+                    "{}{sep}{}",
                     shelf.title(lang),
                     platform_label(&item.platform, lang)
                 ),
@@ -1210,7 +1574,7 @@ impl Renderer {
         };
         self.draw_speech_bubble(
             pal,
-            (w - bubble_w) * 0.5,
+            left_x + (hero_w - bubble_w) * 0.5,
             bubble_y,
             bubble_w,
             bubble_h,
@@ -1223,7 +1587,8 @@ impl Renderer {
         let scroll = app.lib_scroll_pos();
         self.draw_slot_carousel(
             pal,
-            w,
+            left_x,
+            hero_w,
             track_y,
             s,
             count,
@@ -1237,12 +1602,12 @@ impl Renderer {
         );
 
         let prog_y = top_y + avail_h - footer_h - prog_h - (2.0 * s).round();
-        self.draw_progress_rail(pal, pad_x, prog_y, hero_w, app.lib_idx, count, s);
+        self.draw_progress_rail(pal, left_x, prog_y, hero_w, app.lib_idx, count, s);
 
         let footer_y = top_y + avail_h - footer_h;
         self.draw_keycap_footer(
             pal,
-            pad_x,
+            left_x,
             footer_y,
             hero_w,
             s,
@@ -1255,40 +1620,64 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_store_picks(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
         let footer_h = (36.0 * s).round();
         let prog_h = (16.0 * s).round();
         let dock_h = (158.0 * s).round();
         let hero_h =
             (avail_h - footer_h - prog_h - dock_h - (16.0 * s).round()).max((138.0 * s).round());
-        let hero_w = w - pad_x * 2.0;
+        let hero_w = w;
 
         let tint = app
             .store_picks
             .get(app.pick_idx)
             .and_then(|p| p.color.as_deref().and_then(Rgba::from_hex_str))
             .unwrap_or_else(|| Rgba::hex(0xf0832c));
-        draw_hero_sheet(pad_x, top_y, hero_w, hero_h, pal.sheet_fill(tint), pal, s);
+        draw_hero_sheet(left_x, top_y, hero_w, hero_h, pal.sheet_fill(tint), pal, s);
 
         if let Some(pick) = app.store_picks.get(app.pick_idx) {
-            let art_sz = (hero_h - (36.0 * s).round()).clamp(80.0 * s, 128.0 * s);
-            let art_x = pad_x + (20.0 * s).round();
-            let art_y = top_y + (hero_h - art_sz) * 0.5;
+            let portrait_stack = hero_h > hero_w * 0.78 && hero_h > 210.0 * s;
+            let (art_sz, art_x, art_y, info_x, info_w, mut iy) = if portrait_stack {
+                let sz = (hero_h * 0.34).clamp(72.0 * s, 118.0 * s).round();
+                let ax = left_x + (hero_w - sz) * 0.5;
+                let ay = top_y + (16.0 * s).round();
+                (
+                    sz,
+                    ax,
+                    ay,
+                    left_x + (18.0 * s).round(),
+                    hero_w - (36.0 * s).round(),
+                    ay + sz + (12.0 * s).round(),
+                )
+            } else {
+                let sz = (hero_h - (36.0 * s).round())
+                    .clamp(80.0 * s, 136.0 * s)
+                    .round();
+                let ax = left_x + (20.0 * s).round();
+                let ay = top_y + (hero_h - sz) * 0.5;
+                let ix = ax + sz + (20.0 * s).round();
+                (
+                    sz,
+                    ax,
+                    ay,
+                    ix,
+                    left_x + hero_w - ix - (16.0 * s).round(),
+                    ay.max(top_y + (16.0 * s).round()),
+                )
+            };
             self.draw_color_card(art_x, art_y, art_sz, tint, pick.display_name(lang), pal, s);
 
-            let info_x = art_x + art_sz + (20.0 * s).round();
-            let info_w = pad_x + hero_w - info_x - (16.0 * s).round();
-            let mut iy = top_y + (16.0 * s).round();
             self.draw_text(
                 "GIZLET STORE PICKS",
                 info_x,
@@ -1300,8 +1689,9 @@ impl Renderer {
             let title = self.fit(pick.display_name(lang), info_w, (20.0 * s).round());
             self.draw_text(&title, info_x, iy, (20.0 * s).round(), pal.ink);
             iy += (25.0 * s).round();
+            let sep = lang.t("  |  ", "  ·  ");
             let meta = format!(
-                "{}  ·  {}  ·  v{}",
+                "{}{sep}{}{sep}v{}",
                 platform_label(&pick.platform, lang),
                 pick.repo,
                 if pick.version.is_empty() {
@@ -1327,7 +1717,7 @@ impl Renderer {
         } else {
             let msg = if app.store_loaded {
                 lang.t(
-                    "Could not reach Gizlet Store — press X to open built-in Store",
+                    "Could not reach Gizlet Store - press X to open built-in Store",
                     "暂未拉取到商店列表，按 X 打开内置商店",
                 )
             } else {
@@ -1337,8 +1727,8 @@ impl Renderer {
                 )
             };
             self.draw_text_centered(
-                msg,
-                w * 0.5,
+                &self.fit(msg, hero_w - (32.0 * s).round(), (14.5 * s).round()),
+                left_x + hero_w * 0.5,
                 top_y + hero_h * 0.48,
                 (14.5 * s).round(),
                 pal.ink,
@@ -1357,11 +1747,11 @@ impl Renderer {
         } else {
             ""
         };
-        self.draw_lr_header(pal, pad_x, dock_y, hero_w, prev_t, next_t, s);
+        self.draw_lr_header(pal, left_x, dock_y, hero_w, prev_t, next_t, s);
 
         let bubble_y = dock_y + (20.0 * s).round();
         let bubble_h = (52.0 * s).round();
-        let bubble_w = hero_w.min(460.0 * s);
+        let bubble_w = hero_w.min(480.0 * s);
         let (bt, bs) = if let Some(pick) = app.store_picks.get(app.pick_idx) {
             (pick.display_name(lang).to_string(), pick.repo.clone())
         } else {
@@ -1372,7 +1762,7 @@ impl Renderer {
         };
         self.draw_speech_bubble(
             pal,
-            (w - bubble_w) * 0.5,
+            left_x + (hero_w - bubble_w) * 0.5,
             bubble_y,
             bubble_w,
             bubble_h,
@@ -1385,7 +1775,8 @@ impl Renderer {
         let scroll = app.pick_scroll_pos();
         self.draw_slot_carousel(
             pal,
-            w,
+            left_x,
+            hero_w,
             track_y,
             s,
             count,
@@ -1404,12 +1795,12 @@ impl Renderer {
         );
 
         let prog_y = top_y + avail_h - footer_h - prog_h - (2.0 * s).round();
-        self.draw_progress_rail(pal, pad_x, prog_y, hero_w, app.pick_idx, count, s);
+        self.draw_progress_rail(pal, left_x, prog_y, hero_w, app.pick_idx, count, s);
 
         let footer_y = top_y + avail_h - footer_h;
         self.draw_keycap_footer(
             pal,
-            pad_x,
+            left_x,
             footer_y,
             hero_w,
             s,
@@ -1422,18 +1813,20 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_search(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
 
         // Header bar
@@ -1471,7 +1864,7 @@ impl Renderer {
             pal.accent.base,
         );
 
-        // Letter ribbon
+        // Adaptive letter ribbon (9 slots narrow, 13 normal, 17 wide)
         let rib_y = top_y + hdr_h + (8.0 * s).round();
         let rib_h = (28.0 * s).round();
         draw_pixel_box(
@@ -1486,7 +1879,13 @@ impl Renderer {
             1.0,
             false,
         );
-        let visible_slots = 13usize;
+        let visible_slots: usize = if panel_w >= 680.0 * s {
+            17
+        } else if panel_w < 460.0 * s {
+            9
+        } else {
+            13
+        };
         let half = visible_slots / 2;
         let cell_w = (panel_w - (12.0 * s).round()) / visible_slots as f32;
         for slot in 0..visible_slots {
@@ -1555,7 +1954,7 @@ impl Renderer {
         if app.search_results.is_empty() {
             self.draw_text_centered(
                 lang.t("No matching apps", "没有匹配的应用"),
-                w * 0.5,
+                pad_x + panel_w * 0.5,
                 list_y + list_h * 0.45,
                 (15.0 * s).round(),
                 pal.muted,
@@ -1606,19 +2005,22 @@ impl Renderer {
                     s,
                 );
                 let tx = pad_x + (20.0 * s).round() + ico_sz;
-                let name = self.fit(a.display_name(lang), panel_w * 0.55, (14.5 * s).round());
-                self.draw_text(&name, tx, ry + (8.0 * s).round(), (14.5 * s).round(), fg);
-
                 let right_txt = format!(
                     "{}{}",
                     if app.saved.favorites.contains(&a.id) {
-                        "★ "
+                        lang.t("* ", "★ ")
                     } else {
                         ""
                     },
                     platform_label(&a.platform, lang)
                 );
                 let rw = self.measure(&right_txt, (12.0 * s).round());
+                let name = self.fit(
+                    a.display_name(lang),
+                    (panel_w - (tx - pad_x) - rw - (28.0 * s).round()).max(80.0),
+                    (14.5 * s).round(),
+                );
+                self.draw_text(&name, tx, ry + (8.0 * s).round(), (14.5 * s).round(), fg);
                 self.draw_text(
                     &right_txt,
                     pad_x + panel_w - rw - (16.0 * s).round(),
@@ -1645,10 +2047,12 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tools_grid(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
@@ -1672,10 +2076,12 @@ impl Renderer {
         };
         self.draw_six_card_hub(
             pal,
+            left_x,
             w,
             top_y,
             avail_h,
             s,
+            app.grid_cols,
             lang.t("DEVICE TOOLS", "设备工具箱"),
             active.0,
             active.1,
@@ -1689,10 +2095,12 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_settings_grid(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
@@ -1712,10 +2120,12 @@ impl Renderer {
             .collect();
         self.draw_six_card_hub(
             pal,
+            left_x,
             w,
             top_y,
             avail_h,
             s,
+            app.grid_cols,
             lang.t("SETTINGS", "系统设置"),
             active.icon_key,
             lang.t(active.title_en, active.title_zh),
@@ -1733,10 +2143,12 @@ impl Renderer {
     fn draw_six_card_hub(
         &self,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
+        grid_cols: usize,
         eyebrow: &str,
         hero_icon: &str,
         hero_title: &str,
@@ -1748,11 +2160,17 @@ impl Renderer {
         back_lbl: &str,
         open_lbl: &str,
     ) {
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
         let hdr_h = (28.0 * s).round();
-        let grid_h = (176.0 * s).round();
+        let cols = grid_cols.clamp(2, 3);
+        let rows = if cols == 2 { 3 } else { 2 };
+        let grid_h = if rows == 3 {
+            (avail_h * 0.48).clamp(210.0 * s, 290.0 * s).round()
+        } else {
+            (176.0 * s).round()
+        };
         let hero_h =
             (avail_h - footer_h - hdr_h - grid_h - (22.0 * s).round()).max((112.0 * s).round());
 
@@ -1776,16 +2194,17 @@ impl Renderer {
             draw_tex(t, ix, iy, ico_sz, ico_sz, Rgba::rgb(255, 255, 255));
         }
         let tx = ix + ico_sz + (16.0 * s).round();
+        let tw = (pad_x + panel_w - tx - (16.0 * s).round()).max(100.0);
         self.draw_text(eyebrow, tx, iy, (10.5 * s).round(), pal.muted);
         self.draw_text(
-            hero_title,
+            &self.fit(hero_title, tw, (19.0 * s).round()),
             tx,
             iy + (14.0 * s).round(),
             (19.0 * s).round(),
             pal.ink,
         );
         self.draw_text(
-            hero_sub,
+            &self.fit(hero_sub, tw, (12.0 * s).round()),
             tx,
             iy + (38.0 * s).round(),
             (12.0 * s).round(),
@@ -1801,7 +2220,7 @@ impl Renderer {
             pal.muted,
         );
 
-        // Header strip above 3x2 grid
+        // Header strip above grid
         let hy = top_y + hero_h + (8.0 * s).round();
         draw_pixel_box(
             pad_x,
@@ -1831,14 +2250,14 @@ impl Renderer {
             pal.muted,
         );
 
-        // 3x2 card grid (focused card lights up in full Banana Yellow!)
+        // Responsive 3x2 (landscape/square) or 2x3 (portrait) card grid
         let gy = hy + hdr_h + (8.0 * s).round();
         let gap = (8.0 * s).round();
-        let cw = (panel_w - gap * 2.0) / 3.0;
-        let ch = (grid_h - gap) / 2.0;
+        let cw = (panel_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let ch = (grid_h - gap * (rows as f32 - 1.0)) / rows as f32;
         for (i, (ico, title, desc)) in cards.iter().take(6).enumerate() {
-            let col = i % 3;
-            let row = i / 3;
+            let col = i % cols;
+            let row = i / cols;
             let cx = pad_x + col as f32 * (cw + gap);
             let cy = gy + row as f32 * (ch + gap);
             let selected = i == cursor;
@@ -1879,12 +2298,15 @@ impl Renderer {
             } else {
                 pal.muted
             };
-            let cico = (28.0 * s).round();
+            let cico = (28.0 * s).round().min(ch * 0.36);
+            let top_pad = ((ch - cico - (34.0 * s).round()) * 0.5)
+                .max(6.0 * s)
+                .round();
             if let Some(&t) = self.textures.get(&format!("icon:{ico}")) {
                 draw_tex(
                     t,
                     cx + (cw - cico) * 0.5,
-                    cy + (10.0 * s).round(),
+                    cy + top_pad,
                     cico,
                     cico,
                     Rgba::rgb(255, 255, 255),
@@ -1894,7 +2316,7 @@ impl Renderer {
             self.draw_text_centered(
                 &tfit,
                 cx + cw * 0.5,
-                cy + (14.0 * s).round() + cico,
+                cy + top_pad + cico + (4.0 * s).round(),
                 (13.0 * s).round(),
                 fg,
             );
@@ -1902,7 +2324,7 @@ impl Renderer {
             self.draw_text_centered(
                 &dfit,
                 cx + cw * 0.5,
-                cy + (31.0 * s).round() + cico,
+                cy + top_pad + cico + (21.0 * s).round(),
                 (10.0 * s).round(),
                 sub,
             );
@@ -1919,20 +2341,23 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_files(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
 
+        let sep = lang.t("  |  ", "  ·  ");
         let vol_desc = app.volumes.get(app.vol_idx).map_or_else(
             || {
                 lang.t("No external volume mounted", "未挂载外部存储卷")
@@ -1940,7 +2365,7 @@ impl Renderer {
             },
             |v| {
                 format!(
-                    "{} ({})  ·  {} / {}  ·  /{}",
+                    "{} ({}){sep}{} / {}{sep}/{}",
                     v.id,
                     v.fs,
                     format_bytes(v.free_bytes),
@@ -1993,22 +2418,25 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_saves(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
         let total: u64 = app.saves.iter().map(|e| e.bytes).sum();
+        let sep = lang.t("  |  ", "  ·  ");
         let sub = format!(
-            "{} {}  ·  {}",
+            "{} {}{sep}{}",
             app.saves.len(),
             lang.t("apps", "款应用"),
             format_bytes(total)
@@ -2050,25 +2478,28 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_storage(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
+        let sep = lang.t("  |  ", "  ·  ");
         let sub = app.storage.as_ref().map_or_else(
             || lang.t("Storage unavailable", "无法读取存储").into(),
             |st| {
                 let used = st.data_total.saturating_sub(st.data_free);
                 format!(
-                    "{} {} / {}  ·  {} {}",
+                    "{} {} / {}{sep}{} {}",
                     lang.t("Used", "已用"),
                     format_bytes(used),
                     format_bytes(st.data_total),
@@ -2120,18 +2551,20 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_downloads(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
         let sub = format!(
             "{} {}",
@@ -2183,20 +2616,23 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_now_playing(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
         let card_h = avail_h - footer_h - (8.0 * s).round();
+        let cx = pad_x + panel_w * 0.5;
 
         draw_hero_sheet(
             pad_x,
@@ -2209,7 +2645,6 @@ impl Renderer {
         );
 
         if let Some(np) = &app.status.now_playing {
-            let cx = w * 0.5;
             let mut y = top_y + (28.0 * s).round();
             if let Some(&mico) = self.textures.get("icon:music") {
                 let sz = (52.0 * s).round();
@@ -2237,7 +2672,7 @@ impl Renderer {
             let sub = if np.album.is_empty() {
                 np.subtitle.clone()
             } else {
-                format!("{}  ·  {}", np.subtitle, np.album)
+                format!("{}  -  {}", np.subtitle, np.album)
             };
             self.draw_text_centered(
                 &self.fit(&sub, panel_w - (40.0 * s).round(), (13.5 * s).round()),
@@ -2277,17 +2712,22 @@ impl Renderer {
                     "Nothing is playing in the background",
                     "当前没有后台播放的媒体",
                 ),
-                w * 0.5,
+                cx,
                 top_y + card_h * 0.45,
                 (16.0 * s).round(),
                 pal.ink,
             );
-            self.draw_text_centered(
+            let sub = self.fit(
                 lang.t(
                     "Send an audio app like Gizlet Live to background via FN menu",
                     "在支持后台音频的应用中按 FN 选择后台播放",
                 ),
-                w * 0.5,
+                panel_w - (36.0 * s).round(),
+                (12.5 * s).round(),
+            );
+            self.draw_text_centered(
+                &sub,
+                cx,
                 top_y + card_h * 0.45 + (26.0 * s).round(),
                 (12.5 * s).round(),
                 pal.muted,
@@ -2310,30 +2750,33 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_about(
         &self,
         app: &LauncherApp,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         top_y: f32,
         avail_h: f32,
         s: f32,
     ) {
         let lang = app.lang();
-        let pad_x = (16.0 * s).round();
-        let panel_w = w - pad_x * 2.0;
+        let pad_x = left_x;
+        let panel_w = w;
         let footer_h = (36.0 * s).round();
 
         // Tab strip (Overview & QR | Licenses & Credits)
         let tab_h = (30.0 * s).round();
         let half_w = (panel_w - (8.0 * s).round()) * 0.5;
         let tabs = [
-            lang.t("1. BananaOS Style & Website", "1. BananaOS 介绍与官网"),
-            lang.t("2. Open-Source Licenses & Credits", "2. 开源许可与素材致谢"),
+            lang.t("1. BananaOS & Website", "1. BananaOS 介绍与官网"),
+            lang.t("2. Licenses & Credits", "2. 开源许可与素材致谢"),
         ];
         for (ti, label) in tabs.iter().enumerate() {
             let tx = pad_x + ti as f32 * (half_w + (8.0 * s).round());
             let active = ti == app.about_tab;
+            let fitted = self.fit(label, half_w - (12.0 * s).round(), (13.0 * s).round());
             if active {
                 draw_pixel_box(
                     tx,
@@ -2348,7 +2791,7 @@ impl Renderer {
                     false,
                 );
                 self.draw_text_centered(
-                    label,
+                    &fitted,
                     tx + half_w * 0.5,
                     top_y + (8.0 * s).round(),
                     (13.0 * s).round(),
@@ -2368,7 +2811,7 @@ impl Renderer {
                     false,
                 );
                 self.draw_text_centered(
-                    label,
+                    &fitted,
                     tx + half_w * 0.5,
                     top_y + (8.0 * s).round(),
                     (13.0 * s).round(),
@@ -2390,13 +2833,30 @@ impl Renderer {
         );
 
         if app.about_tab == 0 {
-            let qr_box = (body_h - (54.0 * s).round()).clamp(112.0 * s, 180.0 * s);
-            let qr_x = pad_x + panel_w - qr_box - (20.0 * s).round();
-            let qr_y = body_y + (20.0 * s).round();
-            let text_x = pad_x + (20.0 * s).round();
-            let text_w = qr_x - text_x - (18.0 * s).round();
+            let portrait_stack = panel_w < 480.0 * s;
+            let text_x = pad_x + (18.0 * s).round();
+            let (qr_box, qr_x, qr_y, text_w) = if portrait_stack {
+                let qsz = (body_h * 0.34).clamp(96.0 * s, 148.0 * s).round();
+                (
+                    qsz,
+                    pad_x + (panel_w - qsz) * 0.5,
+                    body_y + body_h - qsz - (38.0 * s).round(),
+                    panel_w - (36.0 * s).round(),
+                )
+            } else {
+                let qsz = (body_h - (54.0 * s).round())
+                    .clamp(112.0 * s, 180.0 * s)
+                    .round();
+                let qx = pad_x + panel_w - qsz - (20.0 * s).round();
+                (
+                    qsz,
+                    qx,
+                    body_y + (20.0 * s).round(),
+                    qx - text_x - (18.0 * s).round(),
+                )
+            };
 
-            let mut y = body_y + (18.0 * s).round();
+            let mut y = body_y + (16.0 * s).round();
             if let Some(&bico) = self.textures.get("chrome:banana-32") {
                 let sz = (32.0 * s).round();
                 draw_tex(bico, text_x, y, sz, sz, Rgba::rgb(255, 255, 255));
@@ -2408,35 +2868,61 @@ impl Renderer {
                     pal.accent.base,
                 );
                 self.draw_text(
-                    lang.t(
-                        "Gizlet OS Custom Launcher Example",
-                        "Gizlet OS 官方自定义启动器示例",
+                    &self.fit(
+                        lang.t(
+                            "Gizlet OS Custom Launcher Example",
+                            "Gizlet OS 官方自定义启动器示例",
+                        ),
+                        text_w - sz - (12.0 * s).round(),
+                        (11.5 * s).round(),
                     ),
                     text_x + sz + (10.0 * s).round(),
                     y + (22.0 * s).round(),
                     (11.5 * s).round(),
                     pal.muted,
                 );
-                y += sz + (14.0 * s).round();
+                y += sz + (12.0 * s).round();
             }
 
             let intro = lang.t(
-                "This launcher is an official full-featured example of a custom home screen for Gizlet OS, inspired by BananaOS (BananaLinux) — a lightweight Linux firmware with a pixel-art menu for dual-screen handhelds.",
+                "This launcher is an official full-featured example of a custom home screen for Gizlet OS, inspired by BananaOS (BananaLinux) - a lightweight Linux firmware with a pixel-art menu for handhelds.",
                 "本启动器是 Gizlet OS 自定义主屏启动器的完整官方示例，界面风格与像素素材致敬并依开源协议复用自 BananaOS（BananaLinux）—— 一款为双屏掌机打造的轻量像素风 Linux 系统。",
             );
-            y += self.draw_wrapped(intro, text_x, y, text_w, (12.5 * s).round(), 5, pal.ink)
-                + (10.0 * s).round();
+            let max_intro_lines = if portrait_stack { 4 } else { 5 };
+            y += self.draw_wrapped(
+                intro,
+                text_x,
+                y,
+                text_w,
+                (12.5 * s).round(),
+                max_intro_lines,
+                pal.ink,
+            ) + (8.0 * s).round();
 
             let cap = lang.t(
                 "Demonstrates all 8 Gizlet host proxy permissions: apps, status, system pages, device controls, external files, saves, packages, plus public Store API & background audio.",
                 "完整演示 Gizlet OS 全部 8 项宿主代理权限：应用列表与启动、设备状态、系统页跳转、音量亮度与后台媒体、外部文件、存档保险箱、存储与包管理，以及商店目录与后台音频协作。",
             );
-            y += self.draw_wrapped(cap, text_x, y, text_w, (11.5 * s).round(), 4, pal.muted)
-                + (12.0 * s).round();
+            if !portrait_stack || y + (48.0 * s).round() < qr_y {
+                y += self.draw_wrapped(
+                    cap,
+                    text_x,
+                    y,
+                    text_w,
+                    (11.5 * s).round(),
+                    if portrait_stack { 3 } else { 4 },
+                    pal.muted,
+                ) + (10.0 * s).round();
+            }
 
             // Links box
-            let link_h = (50.0 * s).round();
-            if y + link_h < body_y + body_h - (8.0 * s).round() {
+            let link_h = (48.0 * s).round();
+            let link_limit = if portrait_stack {
+                qr_y - (8.0 * s).round()
+            } else {
+                body_y + body_h - (8.0 * s).round()
+            };
+            if y + link_h < link_limit {
                 draw_pixel_box(
                     text_x,
                     y,
@@ -2450,7 +2936,11 @@ impl Renderer {
                     false,
                 );
                 self.draw_text(
-                    &format!("WEB  {}", BANANA_WEBSITE),
+                    &self.fit(
+                        &format!("WEB  {}", BANANA_WEBSITE),
+                        text_w - (20.0 * s).round(),
+                        (12.0 * s).round(),
+                    ),
                     text_x + (10.0 * s).round(),
                     y + (8.0 * s).round(),
                     (12.0 * s).round(),
@@ -2464,20 +2954,20 @@ impl Renderer {
                 self.draw_text(
                     &gh,
                     text_x + (10.0 * s).round(),
-                    y + (28.0 * s).round(),
+                    y + (27.0 * s).round(),
                     (11.0 * s).round(),
                     pal.ink,
                 );
             }
 
-            // Crisp scannable pixel QR code
-            let qr = if app.about_qr_github {
-                app.qr_github.as_ref()
+            // Crisp cached pixel QR code (1 draw call)
+            let qr_tex = if app.about_qr_github {
+                self.qr_github_tex
             } else {
-                app.qr_website.as_ref()
+                self.qr_website_tex
             };
-            if let Some(matrix) = qr {
-                draw_qr_card(qr_x, qr_y, qr_box, matrix, pal);
+            if let Some(tex) = qr_tex {
+                draw_qr_texture_card(qr_x, qr_y, qr_box, tex, pal);
                 let qlbl = if app.about_qr_github {
                     lang.t("Scan: GitHub Repo", "扫码：GitHub 源码")
                 } else {
@@ -2486,14 +2976,14 @@ impl Renderer {
                 self.draw_text_centered(
                     qlbl,
                     qr_x + qr_box * 0.5,
-                    qr_y + qr_box + (8.0 * s).round(),
+                    qr_y + qr_box + (7.0 * s).round(),
                     (11.0 * s).round(),
                     pal.ink,
                 );
                 self.draw_text_centered(
                     lang.t("Press X to switch QR", "按 X 切换二维码"),
                     qr_x + qr_box * 0.5,
-                    qr_y + qr_box + (22.0 * s).round(),
+                    qr_y + qr_box + (21.0 * s).round(),
                     (10.0 * s).round(),
                     pal.muted,
                 );
@@ -2623,25 +3113,47 @@ impl Renderer {
         );
 
         let pad = (18.0 * s).round();
-        let qr_sz = (128.0 * s).min(mh * 0.44);
-        let qr_x = mx + mw - pad - qr_sz;
-        let qr_y = my + (64.0 * s).round();
+        let portrait_modal = mw < 430.0 * s;
+        let qr_sz = if portrait_modal {
+            (92.0 * s).min(mh * 0.30)
+        } else {
+            (128.0 * s).min(mh * 0.44)
+        };
+        let qr_x = if portrait_modal {
+            mx + (mw - qr_sz) * 0.5
+        } else {
+            mx + mw - pad - qr_sz
+        };
+        let qr_y = if portrait_modal {
+            my + mh - (46.0 * s).round() - qr_sz - (18.0 * s).round()
+        } else {
+            my + (64.0 * s).round()
+        };
 
         // Title bar inside welcome modal
         if let Some(&bico) = self.textures.get("chrome:banana-32") {
             let sz = (32.0 * s).round();
             draw_tex(bico, mx + pad, my + pad, sz, sz, Rgba::rgb(255, 255, 255));
+            let title_max = mw - pad * 2.0 - sz - (10.0 * s).round();
             self.draw_text(
-                lang.t("WELCOME TO BANANA STYLE LAUNCHER", "欢迎使用香蕉像素启动器"),
+                &self.fit(
+                    lang.t("WELCOME TO BANANA STYLE LAUNCHER", "欢迎使用香蕉像素启动器"),
+                    title_max,
+                    (16.0 * s).round(),
+                ),
                 mx + pad + sz + (10.0 * s).round(),
                 my + pad + (2.0 * s).round(),
                 (16.0 * s).round(),
                 pal.accent.base,
             );
             self.draw_text(
-                lang.t(
-                    "Gizlet OS Official Custom Launcher Example",
-                    "Gizlet OS 自定义主屏启动器官方示例",
+                &self.fit(
+                    lang.t(
+                        "Gizlet OS Official Custom Launcher Example",
+                        "Gizlet OS 自定义主屏启动器官方示例",
+                    ),
+                    title_max,
+                    (11.5 * s).round(),
                 ),
                 mx + pad + sz + (10.0 * s).round(),
                 my + pad + (21.0 * s).round(),
@@ -2657,54 +3169,71 @@ impl Renderer {
             pal.rule,
         );
 
-        let text_w = qr_x - (mx + pad) - (16.0 * s).round();
+        let text_w = if portrait_modal {
+            mw - pad * 2.0
+        } else {
+            qr_x - (mx + pad) - (16.0 * s).round()
+        };
         let mut y = my + (68.0 * s).round();
         let body = lang.t(
-            "Inspired by BananaOS (BananaLinux) — a crisp pixel-art Linux firmware for handhelds. Curated MIT, SIL OFL 1.1 & CC0 assets are reused with full attribution.",
+            "Inspired by BananaOS (BananaLinux) - a crisp pixel-art Linux firmware for handhelds. Curated MIT, SIL OFL 1.1 & CC0 assets are reused with full attribution.",
             "本启动器致敬开源项目 BananaOS（BananaLinux），完整遵循 MIT / SIL OFL 1.1 / CC0 许可复用其像素界面配色、字体、图标与音效，并全面接入 Gizlet OS 宿主代理能力。",
         );
-        y += self.draw_wrapped(body, mx + pad, y, text_w, (12.5 * s).round(), 6, pal.ink)
-            + (12.0 * s).round();
-
-        let link_box_h = (48.0 * s).round();
-        draw_pixel_box(
+        y += self.draw_wrapped(
+            body,
             mx + pad,
             y,
             text_w,
-            link_box_h,
-            pal.track_bg,
-            pal.rule,
-            pal.track_hi,
-            pal.shade,
-            1.0,
-            false,
-        );
-        self.draw_text(
-            &format!("WEB  {}", BANANA_WEBSITE),
-            mx + pad + (8.0 * s).round(),
-            y + (7.0 * s).round(),
-            (12.0 * s).round(),
-            pal.accent.base,
-        );
-        self.draw_text(
-            &self.fit(
-                &format!("GIT  {}", BANANA_GITHUB),
-                text_w - (16.0 * s).round(),
-                (11.0 * s).round(),
-            ),
-            mx + pad + (8.0 * s).round(),
-            y + (26.0 * s).round(),
-            (11.0 * s).round(),
+            (12.5 * s).round(),
+            if portrait_modal { 4 } else { 6 },
             pal.ink,
-        );
+        ) + (10.0 * s).round();
 
-        let qr = if app.about_qr_github {
-            app.qr_github.as_ref()
+        let link_box_h = (48.0 * s).round();
+        if !portrait_modal || y + link_box_h < qr_y - (8.0 * s).round() {
+            draw_pixel_box(
+                mx + pad,
+                y,
+                text_w,
+                link_box_h,
+                pal.track_bg,
+                pal.rule,
+                pal.track_hi,
+                pal.shade,
+                1.0,
+                false,
+            );
+            self.draw_text(
+                &self.fit(
+                    &format!("WEB  {}", BANANA_WEBSITE),
+                    text_w - (16.0 * s).round(),
+                    (12.0 * s).round(),
+                ),
+                mx + pad + (8.0 * s).round(),
+                y + (7.0 * s).round(),
+                (12.0 * s).round(),
+                pal.accent.base,
+            );
+            self.draw_text(
+                &self.fit(
+                    &format!("GIT  {}", BANANA_GITHUB),
+                    text_w - (16.0 * s).round(),
+                    (11.0 * s).round(),
+                ),
+                mx + pad + (8.0 * s).round(),
+                y + (26.0 * s).round(),
+                (11.0 * s).round(),
+                pal.ink,
+            );
+        }
+
+        let qr_tex = if app.about_qr_github {
+            self.qr_github_tex
         } else {
-            app.qr_website.as_ref()
+            self.qr_website_tex
         };
-        if let Some(m) = qr {
-            draw_qr_card(qr_x, qr_y, qr_sz, m, pal);
+        if let Some(tex) = qr_tex {
+            draw_qr_texture_card(qr_x, qr_y, qr_sz, tex, pal);
             let lbl = if app.about_qr_github {
                 "GitHub"
             } else {
@@ -2713,7 +3242,7 @@ impl Renderer {
             self.draw_text_centered(
                 lbl,
                 qr_x + qr_sz * 0.5,
-                qr_y + qr_sz + (7.0 * s).round(),
+                qr_y + qr_sz + (6.0 * s).round(),
                 (10.5 * s).round(),
                 pal.muted,
             );
@@ -3323,6 +3852,7 @@ impl Renderer {
     fn draw_slot_carousel<F>(
         &self,
         pal: &Palette,
+        left_x: f32,
         w: f32,
         y: f32,
         s: f32,
@@ -3334,8 +3864,8 @@ impl Renderer {
     ) where
         F: Fn(usize, f32, f32, f32),
     {
-        let track_w = (w - (36.0 * s).round()).min(540.0 * s);
-        let track_x = (w - track_w) * 0.5;
+        let track_w = (w - (12.0 * s).round()).min(720.0 * s);
+        let track_x = left_x + (w - track_w) * 0.5;
         let track_h = (60.0 * s).round();
         draw_pixel_box(
             track_x,
@@ -3354,19 +3884,32 @@ impl Renderer {
             return;
         }
 
-        let cx = w * 0.5;
-        let step = (track_w / 5.2).clamp(84.0 * s, 114.0 * s);
+        // Adapt visible slot count smoothly to screen aspect ratio:
+        // 3 slots on portrait/narrow, 5 slots on 4:3 & 1:1, 7 slots on 16:9 widescreen!
+        let half_slots: i32 = if track_w >= 630.0 * s {
+            3
+        } else if track_w < 430.0 * s {
+            1
+        } else {
+            2
+        };
+        let visible = (half_slots * 2 + 1) as usize;
+
+        let cx = left_x + w * 0.5;
         let slot_sz = (46.0 * s).round();
         let focus_w = (68.0 * s).round();
         let focus_h = (84.0 * s).round();
+        let max_step = ((track_w - slot_sz - (16.0 * s).round()) / (half_slots * 2) as f32)
+            .max(focus_w * 0.92);
+        let step = max_step.clamp(82.0 * s, 118.0 * s);
 
         // Draw non-focused neighbors first, then focused raised Banana Yellow cartridge sleeve on top!
         for pass in 0..2 {
-            for rel in -2i32..=2i32 {
+            for rel in -half_slots..=half_slots {
                 let raw = focused as i32 + rel;
                 let idx = raw.rem_euclid(count as i32) as usize;
-                // Avoid duplicating slots when fewer than 5 items exist.
-                if count < 5 && (raw < 0 || raw >= count as i32) {
+                // Avoid duplicating slots when fewer than `visible` items exist.
+                if count < visible && (raw < 0 || raw >= count as i32) {
                     continue;
                 }
                 let is_center = rel == 0;
@@ -3501,29 +4044,45 @@ impl Renderer {
         if items.is_empty() {
             return;
         }
+        let measure_set = |fs: f32| -> (Vec<(f32, f32)>, f32) {
+            let key_sz = (11.0 * fs).round().max(9.0);
+            let lbl_sz = (12.5 * fs).round().max(10.0);
+            let pairs: Vec<(f32, f32)> = items
+                .iter()
+                .map(|(k, l, _)| {
+                    let kw = (self.measure(k, key_sz) + (9.0 * fs).round()).max(18.0 * fs);
+                    let lw = self.measure(l, lbl_sz);
+                    (kw, kw + lw + (18.0 * fs).round())
+                })
+                .collect();
+            let sum: f32 = pairs.iter().map(|(_, pw)| *pw).sum();
+            (pairs, sum)
+        };
+
+        let mut fs = s;
+        let (mut pairs, mut total_w) = measure_set(fs);
+        let min_gap = (5.0 * s).round();
+        let min_needed = total_w + min_gap * items.len().saturating_sub(1) as f32;
+        if min_needed > w && min_needed > 0.0 {
+            fs = (s * (w / min_needed)).clamp(0.58 * s, s);
+            let (p2, t2) = measure_set(fs);
+            pairs = p2;
+            total_w = t2;
+        }
+
         let pill_h = (26.0 * s).round();
         let py = y + (3.0 * s).round();
-        let key_sz = (11.0 * s).round();
-        let lbl_sz = (12.5 * s).round();
-
-        let widths: Vec<f32> = items
-            .iter()
-            .map(|(k, l, _)| {
-                let kw = (self.measure(k, key_sz) + (10.0 * s).round()).max(20.0 * s);
-                let lw = self.measure(l, lbl_sz);
-                kw + lw + (20.0 * s).round()
-            })
-            .collect();
-        let total_w: f32 = widths.iter().sum();
+        let key_sz = (11.0 * fs).round().max(9.0);
+        let lbl_sz = (12.5 * fs).round().max(10.0);
         let gap = if items.len() > 1 {
-            ((w - total_w) / (items.len() - 1) as f32).clamp(6.0 * s, 28.0 * s)
+            ((w - total_w) / (items.len() - 1) as f32).clamp(4.0 * fs, 28.0 * s)
         } else {
             0.0
         };
         let used = total_w + gap * (items.len().saturating_sub(1)) as f32;
         let mut cx = x + ((w - used) * 0.5).max(0.0);
 
-        for ((k, l, highlighted), pw) in items.iter().zip(widths) {
+        for ((k, l, highlighted), (kw, pw)) in items.iter().zip(pairs) {
             let (bg, border, band, txt_col) = if *highlighted {
                 (pal.fav_body, pal.fav_border, pal.fav_band, pal.fav_ink)
             } else {
@@ -3541,21 +4100,20 @@ impl Renderer {
                 (1.5 * s).max(1.0),
                 false,
             );
-            let kw = (self.measure(k, key_sz) + (10.0 * s).round()).max(20.0 * s);
             let kh = (16.0 * s).round();
-            let kx = cx + (5.0 * s).round();
+            let kx = cx + (4.5 * fs).round();
             let ky = py + (pill_h - kh) * 0.5;
             draw_mini_keycap(kx, ky, kw, kh, pal);
             self.draw_text_centered(
                 k,
                 kx + kw * 0.5,
-                ky + (2.0 * s).round(),
+                ky + (kh - key_sz) * 0.45,
                 key_sz,
                 pal.kbd_ink,
             );
             self.draw_text(
                 l,
-                kx + kw + (7.0 * s).round(),
+                kx + kw + (6.0 * fs).round(),
                 py + (pill_h - lbl_sz) * 0.45,
                 lbl_sz,
                 txt_col,
@@ -3936,6 +4494,12 @@ impl Renderer {
         if let Some((_, tex)) = self.dot_tile.take() {
             unsafe { rl::UnloadTexture(tex) };
         }
+        if let Some(tex) = self.qr_website_tex.take() {
+            unsafe { rl::UnloadTexture(tex) };
+        }
+        if let Some(tex) = self.qr_github_tex.take() {
+            unsafe { rl::UnloadTexture(tex) };
+        }
         for (_, tex) in self.textures.drain() {
             unsafe { rl::UnloadTexture(tex) };
         }
@@ -3944,6 +4508,84 @@ impl Renderer {
                 unsafe { rl::UnloadTexture(t) };
             }
         }
+    }
+}
+
+fn seed_slot_from_app(slot: &mut FontSlot, app: &LauncherApp) -> bool {
+    let lang = app.lang();
+    let mut dirty = false;
+    dirty |= slot.learn_str(&app.host.hello().profile.name);
+    for a in &app.apps {
+        dirty |= slot.learn_str(&a.name);
+        if let Some(z) = &a.localized_name {
+            dirty |= slot.learn_str(z);
+        }
+    }
+    for s in &app.shelves {
+        dirty |= slot.learn_str(s.title(lang));
+        dirty |= slot.learn_str(s.subtitle(lang));
+    }
+    for p in &app.store_picks {
+        dirty |= slot.learn_str(p.display_name(lang));
+        dirty |= slot.learn_str(p.display_desc(lang));
+    }
+    if let Some(np) = &app.status.now_playing {
+        dirty |= slot.learn_str(&np.title);
+        dirty |= slot.learn_str(&np.subtitle);
+        dirty |= slot.learn_str(&np.album);
+    }
+    if let Some(t) = &app.toast {
+        dirty |= slot.learn_str(&t.text);
+    }
+    for e in &app.fs_entries {
+        dirty |= slot.learn_str(&e.name);
+    }
+    for s in &app.saves {
+        dirty |= slot.learn_str(&s.name);
+    }
+    for j in &app.downloads {
+        dirty |= slot.learn_str(&j.name);
+    }
+    dirty
+}
+
+/// Bakes a QR matrix into a single point-filtered GPU texture (1 draw call per frame instead of ~400 rects).
+fn bake_qr_texture(qr: &QrMatrix) -> Option<rl::Texture2D> {
+    let quiet = 2usize;
+    let dim = qr.width + quiet * 2;
+    let mut px = vec![0u8; dim * dim * 4];
+    let bg = Rgba::hex(0xf8f6f0);
+    let fg = Rgba::hex(0x17161c);
+    for y in 0..dim {
+        for x in 0..dim {
+            let dark = x >= quiet
+                && y >= quiet
+                && x < quiet + qr.width
+                && y < quiet + qr.width
+                && qr.is_dark(x - quiet, y - quiet);
+            let c = if dark { fg } else { bg };
+            let i = (y * dim + x) * 4;
+            px[i] = c.r;
+            px[i + 1] = c.g;
+            px[i + 2] = c.b;
+            px[i + 3] = 255;
+        }
+    }
+    let img = rl::Image {
+        data: px.as_mut_ptr().cast(),
+        width: dim as i32,
+        height: dim as i32,
+        mipmaps: 1,
+        format: rl::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+    };
+    let tex = unsafe { rl::LoadTextureFromImage(img) };
+    if tex.id != 0 {
+        unsafe {
+            rl::SetTextureFilter(tex, rl::TextureFilter::TEXTURE_FILTER_POINT as i32);
+        }
+        Some(tex)
+    } else {
+        None
     }
 }
 
@@ -4083,33 +4725,21 @@ fn draw_tex(tex: rl::Texture2D, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {
     }
 }
 
-fn draw_qr_card(x: f32, y: f32, box_sz: f32, qr: &QrMatrix, pal: &Palette) {
+fn draw_qr_texture_card(x: f32, y: f32, box_sz: f32, tex: rl::Texture2D, pal: &Palette) {
     draw_rect(x + 2.0, y + 3.0, box_sz, box_sz, pal.shade);
     draw_rect(x, y, box_sz, box_sz, Rgba::hex(0xf8f6f0));
+    draw_tex(
+        tex,
+        x + 2.0,
+        y + 2.0,
+        box_sz - 4.0,
+        box_sz - 4.0,
+        Rgba::rgb(255, 255, 255),
+    );
     draw_rect_outline(x, y, box_sz, box_sz, 2.0, pal.edge);
-    let quiet = 2usize;
-    let total_mods = qr.width + quiet * 2;
-    let cell = (box_sz / total_mods as f32).floor().max(1.0);
-    let used = cell * total_mods as f32;
-    let ox = x + ((box_sz - used) * 0.5).floor();
-    let oy = y + ((box_sz - used) * 0.5).floor();
-    let dark = Rgba::hex(0x17161c);
-    for my in 0..qr.width {
-        for mx in 0..qr.width {
-            if qr.is_dark(mx, my) {
-                draw_rect(
-                    ox + (mx + quiet) as f32 * cell,
-                    oy + (my + quiet) as f32 * cell,
-                    cell,
-                    cell,
-                    dark,
-                );
-            }
-        }
-    }
 }
 
-fn format_local_clock(clock_24h: bool) -> String {
+fn format_local_clock(clock_24h: bool, compact: bool) -> String {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
@@ -4121,7 +4751,11 @@ fn format_local_clock(clock_24h: bool) -> String {
         let hr = tm.tm_hour;
         let min = tm.tm_min;
         if clock_24h {
-            format!("{mon:02}/{day:02} {hr:02}:{min:02}")
+            if compact {
+                format!("{hr:02}:{min:02}")
+            } else {
+                format!("{mon:02}/{day:02} {hr:02}:{min:02}")
+            }
         } else {
             let (h12, ampm) = match hr {
                 0 => (12, "AM"),
@@ -4129,7 +4763,11 @@ fn format_local_clock(clock_24h: bool) -> String {
                 12 => (12, "PM"),
                 _ => (hr - 12, "PM"),
             };
-            format!("{mon:02}/{day:02} {h12:02}:{min:02} {ampm}")
+            if compact {
+                format!("{h12:02}:{min:02} {ampm}")
+            } else {
+                format!("{mon:02}/{day:02} {h12:02}:{min:02} {ampm}")
+            }
         }
     }
 }
