@@ -12,7 +12,7 @@ A full-featured **BananaOS-inspired pixel-art launcher** for [Gizlet OS](https:/
 
 Built in Rust + `raylib-sys` 6 + `gizlet-device-input`, it works in **two seamless modes**:
 
-1. **Direct Secondary Launch (`二次启动`, instant out of the box)** — Press **A (Open)** directly from Gizlet OS's built-in Home or Store without setting it as your Home Screen first. Uses Gizlet OS's official app broker (`gizlet list`, `gizlet run <ID>`, `gizlet store updates|install|upgrade`, `gizlet network site`), enriches every installed app with its real `manifest.json` localized names and `icon.png`, reads Linux sysfs battery/network/backlight status, and uses a lightweight parent supervisor so launching any app gives it 100% of DRM/KMS/EGL, audio, and RAM before bringing Banana Style Launcher right back on exit.
+1. **Direct Secondary Launch (`二次启动`, instant out of the box)** — Press **A (Open)** directly from Gizlet OS's built-in Home or Store without setting it as your Home Screen first. Uses Gizlet OS's official app broker (`gizlet list`, `gizlet run <ID>`, `gizlet store updates|install|upgrade`, `gizlet network site`), enriches every installed app with its real `manifest.json` localized names and aspect-fitted `icon.png`, caches real Store icons locally, streams live Store install/update progress, reads Linux sysfs battery/network/backlight/Wi-Fi-signal status, and uses a lightweight parent supervisor (with return-from-app input debounce) so launching any app gives it 100% of DRM/KMS/EGL, audio, and RAM before bringing Banana Style Launcher right back on exit.
 2. **Full Home Screen Replacement (`设为主屏启动器`, `GIZLET_HOST_SOCK`)** — Select **Set as home launcher** in App Details (Gizlet OS v0.19.0+) to unlock all 8 host-proxy permissions: flat session handoffs, `return_context` focus restoration, live `status.changed` / `downloads.changed` / `now_playing.changed` events, volume/brightness/sleep controls, External Files, Save Vault, Storage & Apps management, Preview mode, and Kids Mode.
 
 ## Screenshots
@@ -39,16 +39,16 @@ Curated pixel fonts, sound effects, brand sprites, icons, and colour palettes fr
 | Capability / Permission | How It Works |
 | --- | --- |
 | Direct Secondary Launch (`GIZLET_BROKER`) | Lists real installed apps via `gizlet list`, enriches localized names & real icons from read-only package folders, checks `gizlet store updates`, installs/upgrades via `gizlet store install/upgrade`, and launches apps cleanly via parent supervisor + `gizlet run <ID>` |
-| `apps.read` | Smart non-empty shelves (All Library, Favorites, Recent, Games, Apps, dynamic Platforms, Services), Carousel & Grid views (`L2`), Recent/Name/Installed sorting (`R2`), scoped A–Z Search |
+| `apps.read` | Smart non-empty shelves (All Library, Favorites, Recent, Games, Apps, dynamic Platforms, Services), Carousel & Grid views (`L2`), Pin to Front & Hide Apps (`X`), Recent/A–Z/Installed sorting (`R2`), English A–Z + Chinese Pinyin initial search |
 | `apps.launch` | Flat session handoff (`apps.launch`), background audio resume (`apps.resume`), and `return_context.app_id` focus restoration |
-| `status.read` | Live status bar (Wi-Fi, battery %, charging, volume, downloads badge, music note) + live events (`status.changed`, `downloads.changed`, `now_playing.changed`) or sysfs polling in Secondary Mode |
+| `status.read` | Live status bar (Wi-Fi, battery %, charging, downloads badge, music note) + live events (`status.changed`, `downloads.changed`, `now_playing.changed`) or sysfs/procfs polling in Secondary Mode |
 | `system.open` | BananaOS 6-card System Settings hub, Store / Updates / Detail, App & Service Details, Profiles, Power, System Home |
 | `device.control` | START Quick Menu (volume, mute, brightness, sleep), Now Playing media controls, cancel Store downloads |
 | `fs.external` | Device Tools → External Files (browse TF2/USB volumes, create folder, delete, install `.gzl`) |
 | `saves.manage` | Device Tools → Save Vault & App Options (`saves.list`, zip export to `/home/backups/`, import, clear) |
 | `packages.manage` | Device Tools → Storage & Apps (`packages.storage`, `packages.install_local`, `packages.uninstall`) |
-| 4-Tab Gizlet Store Browser | Live catalog via `gizlet network site` + `curl` with All / Games / Apps / Updates tabs and one-button open/install/update |
-| `/run/gizlet/app.sock` | Background audio etiquette (`other-audio on/off`) with BananaOS pixel WAV SFX |
+| 4-Tab Gizlet Store Browser | Live catalog via `gizlet network site` + `curl` with All / Games / Apps / Updates tabs, persistent Store icon cache (`device_icon_url`), streaming install/update progress, and one-button open/install/update |
+| `/run/gizlet/app.sock` | Background audio etiquette (`other-audio on/off`) with BananaOS MIT pixel WAV SFX and optional synthesized 8-bit chiptune menu BGM |
 
 ## Display Adaptation & Handheld Performance
 

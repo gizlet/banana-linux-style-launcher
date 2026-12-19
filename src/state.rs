@@ -3,6 +3,7 @@
 use crate::audio::SoundPref;
 use crate::host::AppInfo;
 use crate::i18n::{Lang, LangPref, platform_label};
+use crate::pinyin;
 use crate::store::StorePick;
 use crate::theme::{AccentId, Rgba, ThemeMode};
 use serde::{Deserialize, Serialize};
@@ -108,9 +109,13 @@ pub struct SavedState {
     pub accent: AccentId,
     pub lang: LangPref,
     pub sounds: SoundPref,
+    pub bgm: bool,
     pub library_view: LibraryView,
     pub sort_mode: SortMode,
     pub favorites: BTreeSet<String>,
+    pub pinned: BTreeSet<String>,
+    pub hidden: BTreeSet<String>,
+    pub show_hidden: bool,
     pub local_last_played: BTreeMap<String, u64>,
     pub last_shelf: String,
     pub last_app_id: Option<String>,
@@ -124,9 +129,13 @@ impl Default for SavedState {
             accent: AccentId::Yellow,
             lang: LangPref::Auto,
             sounds: SoundPref::Auto,
+            bgm: false,
             library_view: LibraryView::Carousel,
             sort_mode: SortMode::Recent,
             favorites: BTreeSet::new(),
+            pinned: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            show_hidden: false,
             local_last_played: BTreeMap::new(),
             last_shelf: "all".into(),
             last_app_id: None,
@@ -191,6 +200,28 @@ impl SavedState {
         } else {
             false
         }
+    }
+
+    pub fn toggle_pin(&mut self, app_id: &str) -> bool {
+        if !self.pinned.remove(app_id) {
+            self.pinned.insert(app_id.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_hidden(&mut self, app_id: &str) -> bool {
+        if !self.hidden.remove(app_id) {
+            self.hidden.insert(app_id.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_visible(&self, app_id: &str) -> bool {
+        self.show_hidden || !self.hidden.contains(app_id)
     }
 
     pub fn record_local_play(&mut self, app_id: &str, ts: u64) {
@@ -274,58 +305,72 @@ fn platform_tint_and_icon(platform: &str) -> (Rgba, &'static str, bool) {
     }
 }
 
-fn sort_indices(indices: &mut [usize], apps: &[AppInfo], mode: SortMode, lang: Lang) {
-    indices.sort_by(|&a, &b| match mode {
-        SortMode::Recent => apps[b]
-            .last_played_at
-            .cmp(&apps[a].last_played_at)
-            .then_with(|| {
-                apps[a]
-                    .display_name(lang)
-                    .to_lowercase()
-                    .cmp(&apps[b].display_name(lang).to_lowercase())
-            }),
-        SortMode::Name => apps[a]
-            .display_name(lang)
-            .to_lowercase()
-            .cmp(&apps[b].display_name(lang).to_lowercase())
-            .then_with(|| apps[a].id.cmp(&apps[b].id)),
-        SortMode::Installed => apps[b]
-            .installed_at
-            .cmp(&apps[a].installed_at)
-            .then_with(|| {
-                apps[a]
-                    .display_name(lang)
-                    .to_lowercase()
-                    .cmp(&apps[b].display_name(lang).to_lowercase())
-            }),
+fn sort_indices(
+    indices: &mut [usize],
+    apps: &[AppInfo],
+    pinned: &BTreeSet<String>,
+    mode: SortMode,
+    lang: Lang,
+) {
+    indices.sort_by(|&a, &b| {
+        let pin_a = pinned.contains(&apps[a].id);
+        let pin_b = pinned.contains(&apps[b].id);
+        pin_b.cmp(&pin_a).then_with(|| match mode {
+            SortMode::Recent => apps[b]
+                .last_played_at
+                .cmp(&apps[a].last_played_at)
+                .then_with(|| {
+                    apps[a]
+                        .display_name(lang)
+                        .to_lowercase()
+                        .cmp(&apps[b].display_name(lang).to_lowercase())
+                }),
+            SortMode::Name => apps[a]
+                .display_name(lang)
+                .to_lowercase()
+                .cmp(&apps[b].display_name(lang).to_lowercase())
+                .then_with(|| apps[a].id.cmp(&apps[b].id)),
+            SortMode::Installed => {
+                apps[b]
+                    .installed_at
+                    .cmp(&apps[a].installed_at)
+                    .then_with(|| {
+                        apps[a]
+                            .display_name(lang)
+                            .to_lowercase()
+                            .cmp(&apps[b].display_name(lang).to_lowercase())
+                    })
+            }
+        })
     });
 }
 
 pub fn build_shelves(
     apps: &[AppInfo],
-    favorites: &BTreeSet<String>,
-    sort_mode: SortMode,
+    saved: &SavedState,
     lang: Lang,
     kids_mode: bool,
 ) -> Vec<Shelf> {
     let mut shelves = Vec::new();
+    let favorites = &saved.favorites;
+    let pinned = &saved.pinned;
+    let sort_mode = saved.sort_mode;
 
-    // 1. Favorites (only shown once the user has pinned at least 1 app with Y)
+    // 1. Favorites (only shown once the user has favorited at least 1 visible app with Y)
     let mut fav_indices: Vec<usize> = apps
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.is_service() && favorites.contains(&a.id))
+        .filter(|(_, a)| !a.is_service() && saved.is_visible(&a.id) && favorites.contains(&a.id))
         .map(|(i, _)| i)
         .collect();
     if !fav_indices.is_empty() {
-        sort_indices(&mut fav_indices, apps, sort_mode, lang);
+        sort_indices(&mut fav_indices, apps, pinned, sort_mode, lang);
         shelves.push(Shelf {
             key: "favorites".into(),
             kind: ShelfKind::Favorites,
             title_en: "Favorites".into(),
             title_zh: "收藏夹".into(),
-            subtitle_en: "Pinned with Y".into(),
+            subtitle_en: "Favorited with Y".into(),
             subtitle_zh: "按 Y 键收藏".into(),
             icon_key: "fav".into(),
             is_platform_icon: false,
@@ -334,11 +379,11 @@ pub fn build_shelves(
         });
     }
 
-    // 2. Recently Played (only shown when at least 1 app has play history)
+    // 2. Recently Played (only shown when at least 1 visible app has play history)
     let mut recent: Vec<usize> = apps
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.is_service() && a.last_played_at.is_some())
+        .filter(|(_, a)| !a.is_service() && saved.is_visible(&a.id) && a.last_played_at.is_some())
         .map(|(i, _)| i)
         .collect();
     if !recent.is_empty() {
@@ -361,10 +406,10 @@ pub fn build_shelves(
     let mut all_apps: Vec<usize> = apps
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.is_service())
+        .filter(|(_, a)| !a.is_service() && saved.is_visible(&a.id))
         .map(|(i, _)| i)
         .collect();
-    sort_indices(&mut all_apps, apps, sort_mode, lang);
+    sort_indices(&mut all_apps, apps, pinned, sort_mode, lang);
     shelves.push(Shelf {
         key: "all".into(),
         kind: ShelfKind::AllApps,
@@ -378,15 +423,15 @@ pub fn build_shelves(
         app_indices: all_apps,
     });
 
-    // 4. Games (shown whenever at least 1 game is installed)
+    // 4. Games (shown whenever at least 1 visible game is installed)
     let mut games: Vec<usize> = apps
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.is_game())
+        .filter(|(_, a)| a.is_game() && saved.is_visible(&a.id))
         .map(|(i, _)| i)
         .collect();
     if !games.is_empty() {
-        sort_indices(&mut games, apps, sort_mode, lang);
+        sort_indices(&mut games, apps, pinned, sort_mode, lang);
         shelves.push(Shelf {
             key: "games".into(),
             kind: ShelfKind::Games,
@@ -401,15 +446,15 @@ pub fn build_shelves(
         });
     }
 
-    // 5. Apps (shown whenever at least 1 non-game app is installed)
+    // 5. Apps (shown whenever at least 1 visible non-game app is installed)
     let mut app_list: Vec<usize> = apps
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.is_service() && !a.is_game())
+        .filter(|(_, a)| !a.is_service() && !a.is_game() && saved.is_visible(&a.id))
         .map(|(i, _)| i)
         .collect();
     if !app_list.is_empty() {
-        sort_indices(&mut app_list, apps, sort_mode, lang);
+        sort_indices(&mut app_list, apps, pinned, sort_mode, lang);
         shelves.push(Shelf {
             key: "apps".into(),
             kind: ShelfKind::Apps,
@@ -427,7 +472,7 @@ pub fn build_shelves(
     // 6. Dynamic Platform shelves (non-native platforms present on the handheld)
     let mut by_platform: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, a) in apps.iter().enumerate() {
-        if a.is_service() {
+        if a.is_service() || !saved.is_visible(&a.id) {
             continue;
         }
         let p = a.platform.trim().to_ascii_lowercase();
@@ -436,7 +481,7 @@ pub fn build_shelves(
         }
     }
     for (platform, mut indices) in by_platform {
-        sort_indices(&mut indices, apps, sort_mode, lang);
+        sort_indices(&mut indices, apps, pinned, sort_mode, lang);
         let (tint, icon_key, is_platform_icon) = platform_tint_and_icon(&platform);
         shelves.push(Shelf {
             key: format!("plat:{platform}"),
@@ -525,7 +570,7 @@ pub fn build_shelves(
 
 pub fn filter_apps(
     apps: &[AppInfo],
-    favorites: &BTreeSet<String>,
+    saved: &SavedState,
     scope: SearchScope,
     query: &str,
     letter: Option<char>,
@@ -534,27 +579,23 @@ pub fn filter_apps(
     let mut out: Vec<usize> = apps
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.is_service())
+        .filter(|(_, a)| !a.is_service() && saved.is_visible(&a.id))
         .filter(|(_, a)| match scope {
             SearchScope::All => true,
             SearchScope::Games => a.is_game(),
             SearchScope::Apps => !a.is_game(),
-            SearchScope::Favorites => favorites.contains(&a.id),
+            SearchScope::Favorites => saved.favorites.contains(&a.id),
             SearchScope::Updates => a.has_update,
         })
         .filter(|(_, a)| {
             if let Some(ch) = letter {
-                let first = a
-                    .name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_ascii_uppercase())
-                    .unwrap_or('#');
+                let en_init = pinyin::text_initial(&a.name);
+                let zh_init = a.localized_name.as_deref().and_then(pinyin::text_initial);
                 if ch == '#' {
-                    if first.is_ascii_alphabetic() {
+                    if en_init.is_some() || zh_init.is_some() {
                         return false;
                     }
-                } else if first != ch {
+                } else if en_init != Some(ch) && zh_init != Some(ch) {
                     return false;
                 }
             }
@@ -570,7 +611,13 @@ pub fn filter_apps(
         })
         .map(|(i, _)| i)
         .collect();
-    out.sort_by(|&a, &b| apps[a].name.cmp(&apps[b].name));
+    out.sort_by(|&a, &b| {
+        let pin_a = saved.pinned.contains(&apps[a].id);
+        let pin_b = saved.pinned.contains(&apps[b].id);
+        pin_b
+            .cmp(&pin_a)
+            .then_with(|| apps[a].name.cmp(&apps[b].name))
+    });
     out
 }
 
@@ -583,8 +630,8 @@ mod tests {
     fn builds_dynamic_platform_and_core_shelves_without_empty_clutter() {
         let mut host = HostClient::standalone("en");
         let apps = host.apps_list(true, false).unwrap();
-        let shelves_no_fav =
-            build_shelves(&apps, &BTreeSet::new(), SortMode::Recent, Lang::En, false);
+        let mut saved = SavedState::default();
+        let shelves_no_fav = build_shelves(&apps, &saved, Lang::En, false);
         assert!(
             !shelves_no_fav
                 .iter()
@@ -597,14 +644,22 @@ mod tests {
                 .any(|s| s.kind == ShelfKind::AllApps && s.app_indices.len() == 10)
         );
 
-        let mut favs = BTreeSet::new();
-        favs.insert("io.gizlet.overeaten".into());
-        let shelves = build_shelves(&apps, &favs, SortMode::Recent, Lang::En, false);
+        saved.favorites.insert("io.gizlet.overeaten".into());
+        saved.pinned.insert("io.gizlet.supertux".into());
+        saved.hidden.insert("io.gizlet.bud-office".into());
+        let shelves = build_shelves(&apps, &saved, Lang::En, false);
         assert!(
             shelves
                 .iter()
                 .any(|s| s.kind == ShelfKind::Favorites && s.app_indices.len() == 1)
         );
+        let all = shelves
+            .iter()
+            .find(|s| s.kind == ShelfKind::AllApps)
+            .unwrap();
+        // Hidden app excluded; pinned SuperTux floats to index 0!
+        assert_eq!(all.app_indices.len(), 9);
+        assert_eq!(apps[all.app_indices[0]].id, "io.gizlet.supertux");
         assert!(
             shelves
                 .iter()
@@ -624,50 +679,68 @@ mod tests {
         assert!(shelves.iter().any(|s| s.kind == ShelfKind::StorePicks));
         assert!(shelves.iter().any(|s| s.kind == ShelfKind::Tools));
         assert!(shelves.iter().any(|s| s.kind == ShelfKind::AboutBanana));
+
+        // Enabling show_hidden brings Bud Office back
+        saved.show_hidden = true;
+        let shelves_revealed = build_shelves(&apps, &saved, Lang::En, false);
+        let all_revealed = shelves_revealed
+            .iter()
+            .find(|s| s.kind == ShelfKind::AllApps)
+            .unwrap();
+        assert_eq!(all_revealed.app_indices.len(), 10);
     }
 
     #[test]
     fn kids_mode_hides_store_services_and_tools() {
         let mut host = HostClient::standalone("en");
         let apps = host.apps_list(true, false).unwrap();
-        let shelves = build_shelves(&apps, &BTreeSet::new(), SortMode::Recent, Lang::En, true);
+        let saved = SavedState::default();
+        let shelves = build_shelves(&apps, &saved, Lang::En, true);
         assert!(!shelves.iter().any(|s| s.kind == ShelfKind::StorePicks));
         assert!(!shelves.iter().any(|s| s.kind == ShelfKind::Services));
         assert!(!shelves.iter().any(|s| s.kind == ShelfKind::Tools));
     }
 
     #[test]
-    fn search_filters_by_scope_query_and_letter() {
+    fn search_filters_by_scope_query_and_english_or_pinyin_letter() {
         let mut host = HostClient::standalone("en");
         let apps = host.apps_list(true, false).unwrap();
-        let mut favs = BTreeSet::new();
-        favs.insert("io.gizlet.overeaten".into());
+        let mut saved = SavedState::default();
+        saved.favorites.insert("io.gizlet.overeaten".into());
         assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::All, "吃吃", None).len(),
+            filter_apps(&apps, &saved, SearchScope::All, "吃吃", None).len(),
+            1
+        );
+        // 'C' matches Chinese Pinyin initials: 吃吃吃 (Overeaten) & 超级企鹅 (SuperTux)
+        let by_c = filter_apps(&apps, &saved, SearchScope::All, "", Some('C'));
+        assert!(by_c.iter().any(|&i| apps[i].id == "io.gizlet.overeaten"));
+        assert!(by_c.iter().any(|&i| apps[i].id == "io.gizlet.supertux"));
+        // 'F' matches 方块世界 (Rustcraft)
+        let by_f = filter_apps(&apps, &saved, SearchScope::All, "", Some('F'));
+        assert!(by_f.iter().any(|&i| apps[i].id == "io.gizlet.rustcraft"));
+        // 'R' still matches English Rustcraft
+        assert_eq!(
+            filter_apps(&apps, &saved, SearchScope::All, "", Some('R')).len(),
             1
         );
         assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::All, "", Some('R')).len(),
+            filter_apps(&apps, &saved, SearchScope::All, "gba", None).len(),
             1
         );
         assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::All, "gba", None).len(),
+            filter_apps(&apps, &saved, SearchScope::Favorites, "", None).len(),
             1
         );
         assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::Favorites, "", None).len(),
-            1
-        );
-        assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::Updates, "", None).len(),
+            filter_apps(&apps, &saved, SearchScope::Updates, "", None).len(),
             2
         );
         assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::Games, "", None).len(),
+            filter_apps(&apps, &saved, SearchScope::Games, "", None).len(),
             7
         );
         assert_eq!(
-            filter_apps(&apps, &favs, SearchScope::Apps, "", None).len(),
+            filter_apps(&apps, &saved, SearchScope::Apps, "", None).len(),
             3
         );
     }

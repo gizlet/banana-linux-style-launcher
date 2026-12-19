@@ -1,13 +1,16 @@
-//! Public Gizlet Store catalog client plus broker-backed Store install/upgrade helpers.
+//! Public Gizlet Store catalog client, persistent handheld icon cache, and
+//! broker-backed streaming Store install/upgrade helpers.
 //!
 //! Resolves the active Store origin via `gizlet network site` (falling back to
-//! `GIZLET_MIRROR` or `https://gizlet.io`) and fetches listed apps with `curl`
-//! so the launcher carries no TLS stack of its own.
+//! `GIZLET_MIRROR` or `https://gizlet.io`) and fetches listed apps & icons with
+//! `curl` so the launcher carries no TLS stack of its own.
 
 use crate::host::gizlet_cli;
 use crate::i18n::Lang;
 use serde_json::Value;
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StoreTab {
@@ -53,6 +56,8 @@ pub struct StorePick {
     pub platform: String,
     pub color: Option<String>,
     pub version: String,
+    pub icon_url: Option<String>,
+    pub cached_icon_path: Option<String>,
 }
 
 impl StorePick {
@@ -82,6 +87,12 @@ pub enum StoreActionResult {
     Failed { message: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreActionUpdate {
+    Progress { label: String, detail: String },
+    Done(StoreActionResult),
+}
+
 pub fn site() -> String {
     Command::new(gizlet_cli())
         .args(["network", "site"])
@@ -97,6 +108,86 @@ pub fn site() -> String {
                 .filter(|origin| !origin.is_empty())
         })
         .unwrap_or_else(|| "https://gizlet.io".into())
+}
+
+pub fn icon_cache_dir() -> Option<PathBuf> {
+    if let Some(save) = std::env::var_os("GIZLET_SAVE_DIR").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(save).join("icon-cache"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|p| !p.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("banana-style-launcher")
+                .join("icons"),
+        );
+    }
+    std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".cache")
+            .join("banana-style-launcher")
+            .join("icons")
+    })
+}
+
+fn safe_cache_filename(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{}.png", if clean.is_empty() { "app" } else { &clean })
+}
+
+/// Returns the local cached PNG path for a Store app ID if already downloaded and valid.
+pub fn cached_icon_for(id: &str) -> Option<String> {
+    let path = icon_cache_dir()?.join(safe_cache_filename(id));
+    is_valid_png(&path).then(|| path.to_string_lossy().into_owned())
+}
+
+fn is_valid_png(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    bytes.len() > 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Downloads a Store app's lightweight icon into `icon_cache_dir()` atomically.
+/// Returns the local PNG path on success or cache hit.
+pub fn download_pick_icon(id: &str, url: &str) -> Option<String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let dir = icon_cache_dir()?;
+    let target = dir.join(safe_cache_filename(id));
+    if is_valid_png(&target) {
+        return Some(target.to_string_lossy().into_owned());
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let tmp = target.with_extension(format!("png.tmp.{}", std::process::id()));
+    let ok = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-o",
+            &tmp.to_string_lossy(),
+            url,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok && is_valid_png(&tmp) && std::fs::rename(&tmp, &target).is_ok() {
+        Some(target.to_string_lossy().into_owned())
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        None
+    }
 }
 
 pub fn fetch_picks(limit: usize) -> Result<Vec<StorePick>, String> {
@@ -115,39 +206,91 @@ pub fn fetch_picks(limit: usize) -> Result<Vec<StorePick>, String> {
         ));
     }
     let catalog: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    Ok(parse(&catalog))
+    let mut picks = parse(&catalog);
+    for p in &mut picks {
+        if p.cached_icon_path.is_none() {
+            p.cached_icon_path = cached_icon_for(&p.id);
+        }
+    }
+    Ok(picks)
 }
 
 /// Installs or updates a Store gizlet via `gizlet store install|upgrade` (allowed through
-/// `GIZLET_BROKER` without root; Gizlet OS handles on-screen user confirmation).
-pub fn broker_install_or_upgrade(
+/// `GIZLET_BROKER` without root; Gizlet OS handles on-screen user confirmation), streaming
+/// live progress lines back to the UI while running.
+pub fn broker_install_or_upgrade_streaming<F>(
     repo: &str,
     installed_id: Option<&str>,
     label: &str,
-) -> StoreActionResult {
+    on_progress: F,
+) -> StoreActionResult
+where
+    F: Fn(String) + Send + 'static,
+{
     let mut cmd = Command::new(gizlet_cli());
     if let Some(id) = installed_id {
         cmd.args(["store", "upgrade", id]);
     } else {
         cmd.args(["store", "install", repo]);
     }
-    match cmd.output() {
-        Ok(out) if out.status.success() => StoreActionResult::Installed {
-            label: label.to_string(),
-        },
-        Ok(out) if out.status.code() == Some(75) => StoreActionResult::Deferred {
-            label: label.to_string(),
-        },
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().strip_prefix("gizlet: ").unwrap_or(l.trim()))
-                .unwrap_or("install failed")
-                .to_string();
-            StoreActionResult::Failed { message: err }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return StoreActionResult::Failed {
+                message: format!("gizlet: {e}"),
+            };
         }
+    };
+
+    let stderr = child.stderr.take();
+    let stdout = child.stdout.take();
+
+    let err_thread = std::thread::spawn(move || {
+        let mut last_line = String::new();
+        if let Some(err) = stderr {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let t = line.trim();
+                if !t.is_empty() {
+                    let clean = t.strip_prefix("gizlet: ").unwrap_or(t).to_string();
+                    on_progress(clean.clone());
+                    last_line = clean;
+                }
+            }
+        }
+        last_line
+    });
+
+    let mut last_out = String::new();
+    if let Some(out) = stdout {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let t = line.trim();
+            if !t.is_empty() {
+                last_out = t.to_string();
+            }
+        }
+    }
+
+    let status = child.wait();
+    let last_err = err_thread.join().unwrap_or_default();
+
+    match status {
+        Ok(st) if st.success() => StoreActionResult::Installed {
+            label: label.to_string(),
+        },
+        Ok(st) if st.code() == Some(75) => StoreActionResult::Deferred {
+            label: label.to_string(),
+        },
+        Ok(_) => StoreActionResult::Failed {
+            message: if !last_err.is_empty() {
+                last_err
+            } else if !last_out.is_empty() {
+                last_out
+            } else {
+                "install failed".into()
+            },
+        },
         Err(e) => StoreActionResult::Failed {
             message: format!("gizlet: {e}"),
         },
@@ -167,6 +310,8 @@ pub fn sample_picks() -> Vec<StorePick> {
             platform: "native".into(),
             color: Some("#c8553d".into()),
             version: "1.4.0".into(),
+            icon_url: None,
+            cached_icon_path: None,
         },
         StorePick {
             id: "io.gizlet.rustcraft".into(),
@@ -179,6 +324,8 @@ pub fn sample_picks() -> Vec<StorePick> {
             platform: "native".into(),
             color: Some("#4b8b5b".into()),
             version: "0.9.2".into(),
+            icon_url: None,
+            cached_icon_path: None,
         },
         StorePick {
             id: "io.gizlet.live".into(),
@@ -191,6 +338,8 @@ pub fn sample_picks() -> Vec<StorePick> {
             platform: "native".into(),
             color: Some("#7a5ce0".into()),
             version: "0.9.1".into(),
+            icon_url: None,
+            cached_icon_path: None,
         },
         StorePick {
             id: "io.gizlet.rayui-gallery".into(),
@@ -203,6 +352,8 @@ pub fn sample_picks() -> Vec<StorePick> {
             platform: "native".into(),
             color: Some("#34b6ff".into()),
             version: "0.2.3".into(),
+            icon_url: None,
+            cached_icon_path: None,
         },
     ]
 }
@@ -229,6 +380,11 @@ fn parse(catalog: &Value) -> Vec<StorePick> {
             let platform = g["platform"].as_str().unwrap_or("native").to_string();
             let color = g["color"].as_str().map(str::to_string);
             let version = g["version"].as_str().unwrap_or_default().to_string();
+            let icon_url = g["device_icon_url"]
+                .as_str()
+                .filter(|s| s.starts_with("http"))
+                .or_else(|| g["icon_url"].as_str().filter(|s| s.starts_with("http")))
+                .map(str::to_string);
             Some(StorePick {
                 id,
                 repo,
@@ -240,6 +396,8 @@ fn parse(catalog: &Value) -> Vec<StorePick> {
                 platform,
                 color,
                 version,
+                icon_url,
+                cached_icon_path: None,
             })
         })
         .collect()
@@ -250,7 +408,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_store_catalog_entries() {
+    fn parses_store_catalog_entries_with_device_icon_url() {
         let catalog = serde_json::json!({
             "gizlets": [
                 {
@@ -263,7 +421,9 @@ mod tests {
                     "category": "game",
                     "platform": "native",
                     "color": "#c8553d",
-                    "version": "1.0.0"
+                    "version": "1.0.0",
+                    "device_icon_url": "https://gizlet.io/assets/overeaten/~device/icon.png",
+                    "icon_url": "https://gizlet.io/assets/overeaten/store/icon.png"
                 },
                 { "repo": "github.com/x/incomplete" }
             ]
@@ -273,5 +433,18 @@ mod tests {
         assert_eq!(picks[0].id, "io.gizlet.overeaten");
         assert_eq!(picks[0].display_name(Lang::ZhCn), "吃吃吃");
         assert_eq!(picks[0].display_desc(Lang::En), "Buffet action");
+        assert_eq!(
+            picks[0].icon_url.as_deref(),
+            Some("https://gizlet.io/assets/overeaten/~device/icon.png")
+        );
+    }
+
+    #[test]
+    fn validates_png_magic_and_safe_cache_names() {
+        assert_eq!(
+            safe_cache_filename("io.gizlet.overeaten"),
+            "io.gizlet.overeaten.png"
+        );
+        assert_eq!(safe_cache_filename("../bad/id"), ".._bad_id.png");
     }
 }

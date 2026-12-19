@@ -215,7 +215,7 @@ impl Renderer {
         };
         r.preload_ui_textures();
         if let Some(app) = initial_app {
-            r.preload_app_icons(&app.apps);
+            r.preload_app_icons(&app.apps, &app.store_picks);
         }
         r
     }
@@ -362,30 +362,27 @@ impl Renderer {
         }
     }
 
-    fn preload_app_icons(&mut self, apps: &[AppInfo]) {
+    fn preload_app_icons(&mut self, apps: &[AppInfo], picks: &[crate::store::StorePick]) {
         for app in apps {
-            if self.app_icons.contains_key(&app.id) {
+            if self.app_icons.get(&app.id).is_some_and(Option::is_some) {
                 continue;
             }
-            let loaded = app
-                .icon_path
-                .as_deref()
-                .and_then(|p| CString::new(p).ok())
-                .and_then(|c| {
-                    let t = unsafe { rl::LoadTexture(c.as_ptr()) };
-                    if t.id != 0 {
-                        unsafe {
-                            rl::SetTextureFilter(
-                                t,
-                                rl::TextureFilter::TEXTURE_FILTER_BILINEAR as i32,
-                            );
-                        }
-                        Some(t)
-                    } else {
-                        None
-                    }
-                });
+            if self.app_icons.contains_key(&app.id) && app.icon_path.is_none() {
+                continue;
+            }
+            let loaded = app.icon_path.as_deref().and_then(load_icon_texture);
             self.app_icons.insert(app.id.clone(), loaded);
+        }
+        for pick in picks {
+            let Some(path) = pick.cached_icon_path.as_deref() else {
+                continue;
+            };
+            if self.app_icons.get(&pick.id).is_some_and(Option::is_some) {
+                continue;
+            }
+            if let Some(tex) = load_icon_texture(path) {
+                self.app_icons.insert(pick.id.clone(), Some(tex));
+            }
         }
     }
 
@@ -430,7 +427,7 @@ impl Renderer {
 
     /// Uploads any newly referenced app icons, glyphs, dot tiles, and QR textures before drawing.
     pub fn prepare_frame(&mut self, app: &LauncherApp) {
-        self.preload_app_icons(&app.apps);
+        self.preload_app_icons(&app.apps, &app.store_picks);
         self.learn_dynamic_texts(app);
         self.ensure_qr_textures(app);
         let pal = app.palette();
@@ -533,6 +530,20 @@ impl Renderer {
             }
         }
 
+        // Crisp 120ms pixel veil transition on screen switches (1 rect, zero GPU stalls)
+        if app.transition_t < 1.0 {
+            let fade = (1.0 - crate::theme::ease_out_cubic(app.transition_t)) * 0.34;
+            if fade > 0.01 {
+                draw_rect(
+                    0.0,
+                    content_y,
+                    w as f32,
+                    content_h,
+                    pal.screen_bg.with_alpha(fade),
+                );
+            }
+        }
+
         // 4. Overlays / Modals
         match &app.modal {
             Modal::None => {}
@@ -579,7 +590,10 @@ impl Renderer {
         let mut rx = right_edge - cw;
         self.draw_text(&clock, rx, mid_y - font_sm * 0.5, font_sm, pal.ink);
 
-        if app.status.now_playing.as_ref().is_some_and(|n| n.playing) || app.other_audio {
+        if app.status.now_playing.as_ref().is_some_and(|n| n.playing)
+            || app.other_audio
+            || app.saved.bgm
+        {
             let note = "♪";
             let nw = self.measure(note, font_sm);
             rx -= nw + (10.0 * s).round();
@@ -1081,14 +1095,27 @@ impl Renderer {
                 },
                 lang.t("STORE", "商店状态"),
             ),
-            ShelfKind::Tools => (
-                app.host.hello().capabilities.len().to_string(),
-                lang.t("PERMS", "已授权"),
-                app.downloads.len().to_string(),
-                lang.t("DOWNLOADS", "下载任务"),
-                format!("{}%", app.status.volume),
-                lang.t("VOLUME", "音量"),
-            ),
+            ShelfKind::Tools => {
+                if app.host.is_secondary() || !app.status.volume_known {
+                    (
+                        format!("{}/6", app.unlocked_tools_count()),
+                        lang.t("TOOLS", "已解锁"),
+                        app.apps.len().to_string(),
+                        lang.t("APPS", "已装应用"),
+                        lang.t("HOME", "主屏模式").into(),
+                        lang.t("UNLOCK", "解锁全部"),
+                    )
+                } else {
+                    (
+                        app.host.hello().capabilities.len().to_string(),
+                        lang.t("PERMS", "已授权"),
+                        app.downloads.len().to_string(),
+                        lang.t("DOWNLOADS", "下载任务"),
+                        format!("{}%", app.status.volume),
+                        lang.t("VOLUME", "音量"),
+                    )
+                }
+            }
             ShelfKind::AboutBanana => (
                 "MIT".into(),
                 lang.t("LICENSE", "开源协议"),
@@ -1548,8 +1575,17 @@ impl Renderer {
                 let ty = cy + (10.0 * s).round();
                 self.draw_app_thumb(item, tx, ty, thumb_sz, pal, s);
 
-                // Crisp pixel-art top-right badge (favorite heart/star or update arrow — identical in EN & ZH)
+                // Crisp pixel-art top-left pin marker & top-right fav/update badge (identical in EN & ZH)
                 let p = (2.0 * s).round().max(1.0);
+                if app.saved.pinned.contains(&item.id) {
+                    let col = if selected { fg } else { pal.accent.base };
+                    let bx = (cx + (7.0 * s).round()).round();
+                    let by = (cy + (7.0 * s).round()).round();
+                    // 5x5 pixel pushpin marker
+                    draw_rect(bx + p, by, p * 3.0, p, col);
+                    draw_rect(bx, by + p, p * 5.0, p * 2.0, col);
+                    draw_rect(bx + p * 2.0, by + p * 3.0, p, p * 2.0, col);
+                }
                 if app.saved.favorites.contains(&item.id) {
                     let col = if selected { fg } else { pal.fav_border };
                     let bx = (cx + cell_w - p * 7.0 - (4.0 * s).round()).round();
@@ -2045,7 +2081,7 @@ impl Renderer {
             if let Some(inst) = installed {
                 self.draw_app_thumb(inst, art_x, art_y, art_sz, pal, s);
             } else {
-                self.draw_color_card(art_x, art_y, art_sz, tint, pick.display_name(lang), pal, s);
+                self.draw_store_pick_thumb(pick, art_x, art_y, art_sz, tint, lang, pal, s);
             }
 
             let status_eye = match installed {
@@ -2080,9 +2116,37 @@ impl Renderer {
                 iy,
                 info_w,
                 (12.5 * s).round(),
-                3,
+                if app.store_status_text.is_some() {
+                    2
+                } else {
+                    3
+                },
                 pal.ink,
             );
+            if let Some(live) = &app.store_status_text {
+                let bar_h = (22.0 * s).round();
+                let bar_y = hero_y + hero_h - bar_h - (10.0 * s).round();
+                draw_pixel_box(
+                    info_x,
+                    bar_y,
+                    info_w,
+                    bar_h,
+                    pal.accent.base,
+                    pal.edge,
+                    pal.accent.light,
+                    pal.shade,
+                    1.0,
+                    false,
+                );
+                let live_fit = self.fit(live, info_w - (14.0 * s).round(), (11.0 * s).round());
+                self.draw_text(
+                    &live_fit,
+                    info_x + (7.0 * s).round(),
+                    bar_y + (5.0 * s).round(),
+                    (11.0 * s).round(),
+                    ink_on(pal.accent.base),
+                );
+            }
         } else {
             let msg = if app.store_tab == StoreTab::Updates && app.store_loaded {
                 lang.t(
@@ -2178,7 +2242,7 @@ impl Renderer {
                         .as_deref()
                         .and_then(Rgba::from_hex_str)
                         .unwrap_or_else(|| Rgba::hex(0xf0832c));
-                    self.draw_color_card(x, y, sz, col, p.display_name(lang), pal, s);
+                    self.draw_store_pick_thumb(p, x, y, sz, col, lang, pal, s);
                 }
             },
         );
@@ -2250,7 +2314,7 @@ impl Renderer {
         );
         let hdr_title = format!(
             "{}  [{}]",
-            lang.t("Filter", "快速筛选"),
+            lang.t("Filter (A-Z)", "快筛 (A-Z / 拼音)"),
             app.search_scope.label(lang)
         );
         let cnt = format!(
@@ -2421,9 +2485,14 @@ impl Renderer {
                 );
                 let tx = pad_x + (20.0 * s).round() + ico_sz;
                 let right_txt = format!(
-                    "{}{}",
+                    "{}{}{}",
+                    if app.saved.pinned.contains(&a.id) {
+                        lang.t("PIN | ", "置顶 · ")
+                    } else {
+                        ""
+                    },
                     if app.saved.favorites.contains(&a.id) {
-                        lang.t("* ", "★ ")
+                        lang.t("FAV | ", "★ ")
                     } else {
                         ""
                     },
@@ -2482,13 +2551,30 @@ impl Renderer {
             ("music", lang.t("Now Playing", "正在播放"), lang.t("background media", "后台音乐控制"), "device.control", lang.t("Play, pause, skip tracks, adjust music volume, or jump back into the background audio app.", "控制后台音频应用的播放、暂停、切歌与音乐音量，或直接切回前台。")),
             ("gear", lang.t("System Settings", "系统设置"), lang.t("6-card settings hub", "跳转质子 OS 设置"), "system.open", lang.t("Jump straight to Gizlet OS Display, Wi-Fi, Bluetooth, Controls, Profiles, and OTA Updates.", "以 BananaOS 六宫格风格直达质子 OS 显示、网络、控制、档案与系统更新页。")),
         ];
-        let active = cards[app.tools_cursor.min(cards.len() - 1)];
-        let granted = app.host.can(active.3);
-        let badge = if granted {
-            format!("{}  [{}]", active.3, lang.t("GRANTED", "已授权"))
+        let active_idx = app.tools_cursor.min(cards.len() - 1);
+        let active = cards[active_idx];
+        let unlocked = app.tool_card_unlocked(active_idx);
+        let badge = if unlocked {
+            format!("{}  [{}]", active.3, lang.t("READY", "可用"))
+        } else if app.host.is_secondary() {
+            lang.t(
+                "HOME LAUNCHER REQUIRED  [PRESS Y FOR 3-STEP GUIDE]",
+                "需设为主屏启动器解锁  [按 Y 查看 3 步引导]",
+            )
+            .into()
         } else {
             format!("{}  [{}]", active.3, lang.t("OFF", "未授权"))
         };
+        let locked_flags = [
+            !app.tool_card_unlocked(0),
+            !app.tool_card_unlocked(1),
+            !app.tool_card_unlocked(2),
+            !app.tool_card_unlocked(3),
+            !app.tool_card_unlocked(4),
+            !app.tool_card_unlocked(5),
+        ];
+        let extra_footer = (app.host.is_secondary() || app.unlocked_tools_count() < 6)
+            .then(|| ("Y", lang.t("Home Guide", "设为主屏引导")));
         self.draw_six_card_hub(
             pal,
             left_x,
@@ -2503,10 +2589,20 @@ impl Renderer {
             &badge,
             active.4,
             &cards.map(|c| (c.0, c.1, c.2)),
+            &locked_flags,
             app.tools_cursor,
-            lang.t("Choose a tool", "选择一个工具"),
+            if app.host.is_secondary() {
+                lang.t("Home mode unlocks all 6", "设为主屏即可解锁全部 6 项")
+            } else {
+                lang.t("Choose a tool", "选择一个工具")
+            },
             lang.t("Back", "返回"),
-            lang.t("Open", "打开"),
+            if unlocked {
+                lang.t("Open", "打开")
+            } else {
+                lang.t("Locked", "未解锁")
+            },
+            extra_footer,
         );
     }
 
@@ -2547,10 +2643,12 @@ impl Renderer {
             active.target,
             lang.t(active.desc_en, active.desc_zh),
             &items,
+            &[false; 6],
             app.settings_cursor,
             lang.t("Choose a group", "选择设置分类"),
             lang.t("Back", "返回"),
             lang.t("Open", "进入"),
+            None,
         );
     }
 
@@ -2570,10 +2668,12 @@ impl Renderer {
         hero_sub: &str,
         hero_desc: &str,
         cards: &[(&str, &str, &str)],
+        locked: &[bool],
         cursor: usize,
         grid_hint: &str,
         back_lbl: &str,
         open_lbl: &str,
+        extra_footer: Option<(&str, &str)>,
     ) {
         let pad_x = left_x;
         let panel_w = w;
@@ -2717,6 +2817,7 @@ impl Renderer {
             let top_pad = ((ch - cico - (34.0 * s).round()) * 0.5)
                 .max(6.0 * s)
                 .round();
+            let is_locked = locked.get(i).copied().unwrap_or(false);
             if let Some(&t) = self.textures.get(&format!("icon:{ico}")) {
                 draw_tex(
                     t,
@@ -2724,8 +2825,23 @@ impl Renderer {
                     cy + top_pad,
                     cico,
                     cico,
-                    Rgba::rgb(255, 255, 255),
+                    if is_locked && !selected {
+                        Rgba::rgb(255, 255, 255).with_alpha(0.55)
+                    } else {
+                        Rgba::rgb(255, 255, 255)
+                    },
                 );
+            }
+            if is_locked {
+                // Crisp 5x7 pixel padlock in top-right corner of locked tool cards
+                let lp = (2.0 * s).round().max(1.0);
+                let lx = (cx + cw - lp * 7.0 - (5.0 * s).round()).round();
+                let ly = (cy + (6.0 * s).round()).round();
+                let lcol = if selected { fg } else { pal.muted };
+                draw_rect(lx + lp, ly, lp * 3.0, lp, lcol);
+                draw_rect(lx + lp, ly + lp, lp, lp * 2.0, lcol);
+                draw_rect(lx + lp * 3.0, ly + lp, lp, lp * 2.0, lcol);
+                draw_rect(lx, ly + lp * 3.0, lp * 5.0, lp * 4.0, lcol);
             }
             let tfit = self.fit(title, cw - (12.0 * s).round(), (13.0 * s).round());
             self.draw_text_centered(
@@ -2746,14 +2862,29 @@ impl Renderer {
         }
 
         let footer_y = top_y + avail_h - footer_h;
-        self.draw_keycap_footer(
-            pal,
-            pad_x,
-            footer_y,
-            panel_w,
-            s,
-            &[("B", back_lbl, false), ("A", open_lbl, false)],
-        );
+        if let Some((ek, el)) = extra_footer {
+            self.draw_keycap_footer(
+                pal,
+                pad_x,
+                footer_y,
+                panel_w,
+                s,
+                &[
+                    ("B", back_lbl, false),
+                    ("A", open_lbl, false),
+                    (ek, el, false),
+                ],
+            );
+        } else {
+            self.draw_keycap_footer(
+                pal,
+                pad_x,
+                footer_y,
+                panel_w,
+                s,
+                &[("B", back_lbl, false), ("A", open_lbl, false)],
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3812,6 +3943,26 @@ impl Renderer {
                     lang.t("Menu Sounds", "菜单音效").into(),
                     format!("< {:?} >", app.saved.sounds),
                 ),
+                QuickItem::MenuMusic => (
+                    lang.t("8-Bit Menu BGM", "8-Bit 菜单音乐").into(),
+                    if app.saved.bgm {
+                        lang.t("< On >", "< 开启 >").into()
+                    } else {
+                        lang.t("< Off >", "< 关闭 >").into()
+                    },
+                ),
+                QuickItem::HiddenApps => (
+                    format!(
+                        "{} ({})",
+                        lang.t("Hidden Apps", "隐藏应用"),
+                        app.saved.hidden.len()
+                    ),
+                    if app.saved.show_hidden {
+                        lang.t("< Shown >", "< 显示中 >").into()
+                    } else {
+                        lang.t("< Hidden >", "< 已隐藏 >").into()
+                    },
+                ),
                 QuickItem::OpenStore => (
                     lang.t("Gizlet Store", "打开 Gizlet 商店").into(),
                     "→".into(),
@@ -3938,6 +4089,8 @@ impl Renderer {
         );
 
         let is_fav = app.saved.favorites.contains(&item.id);
+        let is_pinned = app.saved.pinned.contains(&item.id);
+        let is_hidden = app.saved.hidden.contains(&item.id);
         let list_y = my + (54.0 * s).round();
         for (i, &opt) in opts.iter().enumerate() {
             let ry = list_y + i as f32 * row_h;
@@ -3968,6 +4121,20 @@ impl Renderer {
                         lang.t("Remove from Favorites", "取消收藏")
                     } else {
                         lang.t("Add to Favorites", "加入收藏夹")
+                    }
+                }
+                AppOption::TogglePin => {
+                    if is_pinned {
+                        lang.t("Unpin from Front", "取消置顶")
+                    } else {
+                        lang.t("Pin to Front of Shelves", "置顶到货架前排")
+                    }
+                }
+                AppOption::ToggleHide => {
+                    if is_hidden {
+                        lang.t("Unhide App", "取消隐藏应用")
+                    } else {
+                        lang.t("Hide from Shelves", "从货架隐藏此应用")
                     }
                 }
                 AppOption::SystemDetail => lang.t("App Details & Permissions", "应用详情与权限"),
@@ -4393,14 +4560,19 @@ impl Renderer {
                     let pad_i = (5.0 * s).round();
                     draw_item(idx, ix + pad_i, iy + pad_i, inner - pad_i * 2.0);
 
-                    // START / 开始 label
-                    self.draw_text_centered(
-                        start_label,
-                        sx,
-                        fy + focus_h - (22.0 * s).round(),
-                        (12.0 * s).round(),
-                        ink_on(pal.accent.base),
-                    );
+                    // START / 进入 label (crisp faux-bold for CJK so it matches bold English START!)
+                    let is_cjk = !start_label.is_ascii();
+                    let lbl_sz = if is_cjk {
+                        (13.0 * s).round()
+                    } else {
+                        (12.0 * s).round()
+                    };
+                    let ly = fy + focus_h - (22.5 * s).round();
+                    let col = ink_on(pal.accent.base);
+                    self.draw_text_centered(start_label, sx, ly, lbl_sz, col);
+                    if is_cjk {
+                        self.draw_text_centered(start_label, sx + 1.0, ly, lbl_sz, col);
+                    }
                 } else {
                     let ix = sx - slot_sz * 0.5;
                     let iy = y + (track_h - slot_sz) * 0.5;
@@ -4618,7 +4790,7 @@ impl Renderer {
     fn draw_app_thumb(&self, item: &AppInfo, x: f32, y: f32, sz: f32, pal: &Palette, s: f32) {
         if let Some(Some(tex)) = self.app_icons.get(&item.id) {
             draw_rect(x, y, sz, sz, pal.frame_bg);
-            draw_tex(
+            draw_tex_fit(
                 *tex,
                 x + 1.0,
                 y + 1.0,
@@ -4655,6 +4827,34 @@ impl Renderer {
             }
         };
         self.draw_cartridge_card(x, y, sz, col, &item.name, Some(glyph_key), pal, s);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_store_pick_thumb(
+        &self,
+        pick: &crate::store::StorePick,
+        x: f32,
+        y: f32,
+        sz: f32,
+        col: Rgba,
+        lang: Lang,
+        pal: &Palette,
+        s: f32,
+    ) {
+        if let Some(Some(tex)) = self.app_icons.get(&pick.id) {
+            draw_rect(x, y, sz, sz, pal.frame_bg);
+            draw_tex_fit(
+                *tex,
+                x + 1.0,
+                y + 1.0,
+                sz - 2.0,
+                sz - 2.0,
+                Rgba::rgb(255, 255, 255),
+            );
+            draw_rect_outline(x, y, sz, sz, (1.5 * s).max(1.0), pal.frame_border);
+            return;
+        }
+        self.draw_color_card(x, y, sz, col, pick.display_name(lang), pal, s);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5126,6 +5326,33 @@ fn draw_meter(x: f32, y: f32, w: f32, h: f32, frac: f32, pal: &Palette) {
         draw_rect(x + 2.0, y + 2.0, fill, 2.0, pal.accent.light);
     }
     draw_rect_outline(x, y, w, h, 1.5, pal.edge);
+}
+
+fn load_icon_texture(path: &str) -> Option<rl::Texture2D> {
+    let c = CString::new(path).ok()?;
+    let t = unsafe { rl::LoadTexture(c.as_ptr()) };
+    if t.id != 0 {
+        unsafe {
+            rl::SetTextureFilter(t, rl::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+        }
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn draw_tex_fit(tex: rl::Texture2D, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {
+    if tex.width <= 0 || tex.height <= 0 {
+        return;
+    }
+    let tw = tex.width as f32;
+    let th = tex.height as f32;
+    let scale = (w / tw).min(h / th);
+    let dw = (tw * scale).max(1.0);
+    let dh = (th * scale).max(1.0);
+    let dx = x + (w - dw) * 0.5;
+    let dy = y + (h - dh) * 0.5;
+    draw_tex(tex, dx, dy, dw, dh, tint);
 }
 
 fn draw_tex(tex: rl::Texture2D, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {

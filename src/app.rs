@@ -15,7 +15,7 @@ use crate::qr::QrMatrix;
 use crate::state::{
     LibraryView, SavedState, SearchScope, Shelf, ShelfKind, build_shelves, filter_apps,
 };
-use crate::store::{StoreActionResult, StorePick, StoreTab};
+use crate::store::{StoreActionResult, StoreActionUpdate, StorePick, StoreTab};
 use crate::theme::{Palette, ease_out_cubic};
 use gizlet_device_input::Button;
 use std::collections::BTreeSet;
@@ -26,7 +26,7 @@ pub const BANANA_GITHUB: &str = "https://github.com/Bananalinux/BananaLinux";
 
 /// Static Chinese UI characters pre-baked into the CJK pixel font atlas at boot
 /// to avoid mid-frame atlas rebuild spikes on handheld GPUs.
-pub const SCREEN_TITLES_ZH_SEED: &str = "°·×—•…→▶▸▾◀★☆♪✕、。一三上下不与世个中为主义之乐二于云享亮介从代以件任份企休体作使例依保停储像儿先入全公六共关其具内出分切列刚创删到制前力办加务动助包匹区协单占卡即卷卸原及双取口只可台司吃合后含启商器回图在地块型士声备复外大天夹始媒子字存孤安完官定实客室宫宿导寿射将小就屏展工已幕平并序库应店度建开式强当录影往循快态恢情意戏成或户所打扫拉择持挂按换据捷授掌排接控搜播操支收放效敬数整文新方无时明星映昨是显暂暗更最有服未本机权材条板析果架查标格案档检植模次欢款歌正母沙没法浅浏消清游源漂演灯热牙物状王玩理生用电界的盒盘目直看眠码确示离积移程空立童端第筛签管箱类精系素索级线组绍结络统继绪续维网置群胃能自至致色节芽菜蓝蕉藏行街表袋装要视览言计认议许设试该详语误说请读调谢货质超跳转轻载输达迎运近返进远连退选速造遵部配量钟锁错键门闭间队限除险需震静面音页项预频题风餐香骑鹅默（），：「」引导步骤步即可未连接宿主代理先体验再切替好偏保存下效生轮播网格排序视图名称安装时间全部应用二次启动直接打开主屏桌面切换只读弹窗提交刷成失败正在准备升级获取效效率工具箱";
+pub const SCREEN_TITLES_ZH_SEED: &str = "°·×—•…→▶▸▾◀★☆♪✕、。一三上下不与世个中为主义之乐二于云享亮介从代以件任份企休体作使例依保停储像儿先入全公六共关其具内出分切列刚创删到制前力办加务动助包匹区协单占卡即卷卸原及双取口只可台司吃合后含启商器回图在地块型士声备复外大天夹始媒子字存孤安完官定实客室宫宿导寿射将小就屏展工已幕平并序库应店度建开式强当录影往循快态恢情意戏成或户所打扫拉择持挂按换据捷授掌排接控搜播操支收放效敬数整文新方无时明星映昨是显暂暗更最有服未本机权材条板析果架查标格案档检植模次欢款歌正母沙没法浅浏消清游源漂演灯热牙物状王玩理生用电界的盒盘目直看眠码确示离积移程空立童端第筛签管箱类精系素索级线组绍结络统继绪续维网置群胃能自至致色节芽菜蓝蕉藏行街表袋装要视览言计认议许设试该详语误说请读调谢货质超跳转轻载输达迎运近返进远连退选速造遵部配量钟锁错键门闭间队限除险需震静面音页项预频题风餐香骑鹅默（），：「」引导步骤步即可未连接宿主代理先体验再切替好偏保存下效生轮播网格排序视图名称安装时间全部应用二次启动直接打开主屏桌面切换只读弹窗提交刷成失败正在准备升级获取效效率工具箱置顶隐藏取消解锁音乐背景旋律拼音首字";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -63,6 +63,8 @@ pub enum QuickItem {
     Accent,
     Language,
     Sounds,
+    MenuMusic,
+    HiddenApps,
     OpenStore,
     SettingsGrid,
     DeviceTools,
@@ -78,6 +80,8 @@ pub enum QuickItem {
 pub enum AppOption {
     LaunchOrResume,
     ToggleFavorite,
+    TogglePin,
+    ToggleHide,
     SystemDetail,
     CheckUpdates,
     ExportSaves,
@@ -202,6 +206,7 @@ pub struct LauncherApp {
     pub secondary_launch_id: Option<String>,
     pub pending_store_action: Option<(String, Option<String>, String)>,
     pub store_busy: bool,
+    pub store_status_text: Option<String>,
     pub other_audio: bool,
 
     // Home & Library cursors + eased scroll animations
@@ -259,6 +264,7 @@ pub struct LauncherApp {
 
     // Visual timing & feedback
     pub elapsed: f32,
+    pub transition_t: f32,
     pub toast: Option<Toast>,
     pub pending_cues: Vec<Cue>,
 }
@@ -310,7 +316,7 @@ impl LauncherApp {
         };
         let kids = host.kids_mode();
         let init_lang = Lang::resolve(saved.lang, &host.hello().profile.language);
-        let shelves = build_shelves(&apps, &saved.favorites, saved.sort_mode, init_lang, kids);
+        let shelves = build_shelves(&apps, &saved, init_lang, kids);
 
         // Restore focus from return_context.app_id when returning from a launched app.
         let mut screen = if unconnected {
@@ -375,7 +381,7 @@ impl LauncherApp {
             Modal::None
         };
 
-        let search_results = filter_apps(&apps, &saved.favorites, SearchScope::All, "", None);
+        let search_results = filter_apps(&apps, &saved, SearchScope::All, "", None);
         let store_picks = if host.is_standalone() {
             crate::store::sample_picks()
         } else {
@@ -401,6 +407,7 @@ impl LauncherApp {
             secondary_launch_id: None,
             pending_store_action: None,
             store_busy: false,
+            store_status_text: None,
             other_audio: false,
             shelf_idx,
             shelf_scroll_from: shelf_idx as f32,
@@ -438,6 +445,7 @@ impl LauncherApp {
             qr_website: QrMatrix::encode(BANANA_WEBSITE),
             qr_github: QrMatrix::encode(BANANA_GITHUB),
             elapsed: 0.0,
+            transition_t: 1.0,
             toast: None,
             pending_cues: vec![Cue::Ready],
         }
@@ -500,6 +508,7 @@ impl LauncherApp {
 
     pub fn tick(&mut self, dt: f32) {
         self.elapsed += dt;
+        self.transition_t = (self.transition_t + dt * 8.5).min(1.0);
         self.shelf_scroll_t = (self.shelf_scroll_t + dt * 7.5).min(1.0);
         self.lib_scroll_t = (self.lib_scroll_t + dt * 7.5).min(1.0);
         self.pick_scroll_t = (self.pick_scroll_t + dt * 7.5).min(1.0);
@@ -544,6 +553,32 @@ impl LauncherApp {
         }
         if changed {
             self.rebuild_shelves_preserving_focus();
+        }
+    }
+
+    pub fn apply_store_icon_cached(&mut self, id: &str, path: String) {
+        for pick in &mut self.store_picks {
+            if pick.id == id {
+                pick.cached_icon_path = Some(path.clone());
+            }
+        }
+    }
+
+    pub fn apply_store_action_update(&mut self, upd: StoreActionUpdate) {
+        match upd {
+            StoreActionUpdate::Progress { label, detail } => {
+                let text = format!("{label}: {detail}");
+                self.store_status_text = Some(text.clone());
+                self.toast = Some(Toast {
+                    text,
+                    is_error: false,
+                    ttl: 6.0,
+                });
+            }
+            StoreActionUpdate::Done(res) => {
+                self.store_status_text = None;
+                self.apply_store_action_result(res);
+            }
         }
     }
 
@@ -617,6 +652,20 @@ impl LauncherApp {
         }
     }
 
+    pub fn tool_card_unlocked(&self, idx: usize) -> bool {
+        match idx {
+            0 => self.host.can("fs.external"),
+            1 => self.host.can("saves.manage"),
+            2 => self.host.can("packages.manage"),
+            3 | 4 => !self.host.is_secondary() && self.host.can("status.read"),
+            _ => self.host.can("system.open"),
+        }
+    }
+
+    pub fn unlocked_tools_count(&self) -> usize {
+        (0..6).filter(|&i| self.tool_card_unlocked(i)).count()
+    }
+
     pub fn quick_items(&self) -> Vec<QuickItem> {
         if self.host.is_unconnected() {
             return vec![
@@ -624,23 +673,29 @@ impl LauncherApp {
                 QuickItem::Accent,
                 QuickItem::Language,
                 QuickItem::Sounds,
+                QuickItem::MenuMusic,
                 QuickItem::AboutBanana,
                 QuickItem::SystemHome,
             ];
         }
         if self.host.is_secondary() {
-            return vec![
+            let mut items = vec![
                 QuickItem::LibraryView,
                 QuickItem::SortMode,
                 QuickItem::Theme,
                 QuickItem::Accent,
                 QuickItem::Language,
                 QuickItem::Sounds,
-                QuickItem::OpenStore,
-                QuickItem::HomeSetupGuide,
-                QuickItem::AboutBanana,
-                QuickItem::SystemHome,
+                QuickItem::MenuMusic,
             ];
+            if !self.saved.hidden.is_empty() {
+                items.push(QuickItem::HiddenApps);
+            }
+            items.push(QuickItem::OpenStore);
+            items.push(QuickItem::HomeSetupGuide);
+            items.push(QuickItem::AboutBanana);
+            items.push(QuickItem::SystemHome);
+            return items;
         }
         let kids = self.host.kids_mode();
         let mut items = vec![
@@ -652,7 +707,11 @@ impl LauncherApp {
             QuickItem::Accent,
             QuickItem::Language,
             QuickItem::Sounds,
+            QuickItem::MenuMusic,
         ];
+        if !self.saved.hidden.is_empty() {
+            items.push(QuickItem::HiddenApps);
+        }
         if !kids {
             items.push(QuickItem::OpenStore);
             items.push(QuickItem::SettingsGrid);
@@ -676,6 +735,8 @@ impl LauncherApp {
         let mut opts = vec![AppOption::LaunchOrResume];
         if !app.is_service() {
             opts.push(AppOption::ToggleFavorite);
+            opts.push(AppOption::TogglePin);
+            opts.push(AppOption::ToggleHide);
         }
         if !kids {
             if !self.host.is_secondary() {
@@ -701,13 +762,7 @@ impl LauncherApp {
             .unwrap_or_else(|| "all".into());
         let current_app = self.current_lib_app().map(|(_, a)| a.id.clone());
         let lang = self.lang();
-        self.shelves = build_shelves(
-            &self.apps,
-            &self.saved.favorites,
-            self.saved.sort_mode,
-            lang,
-            self.host.kids_mode(),
-        );
+        self.shelves = build_shelves(&self.apps, &self.saved, lang, self.host.kids_mode());
         self.shelf_idx = self
             .shelves
             .iter()
@@ -744,13 +799,7 @@ impl LauncherApp {
             .get(self.search_letter_idx)
             .copied()
             .flatten();
-        self.search_results = filter_apps(
-            &self.apps,
-            &self.saved.favorites,
-            self.search_scope,
-            "",
-            letter,
-        );
+        self.search_results = filter_apps(&self.apps, &self.saved, self.search_scope, "", letter);
         if self.search_cursor >= self.search_results.len() {
             self.search_cursor = self.search_results.len().saturating_sub(1);
         }
@@ -804,18 +853,28 @@ impl LauncherApp {
     /// Note: `gizlet-device-input` already applies `GIZLET_SWAP_AB` and
     /// `GIZLET_INPUT_CONFIG`, so we intentionally do NOT swap A/B again here.
     pub fn on_button(&mut self, btn: Button) {
+        let prev_screen = self.screen;
         // Modals capture all input first.
         match self.modal.clone() {
             Modal::Welcome => {
                 self.on_welcome_button(btn);
+                if self.screen != prev_screen {
+                    self.transition_t = 0.0;
+                }
                 return;
             }
             Modal::QuickMenu { cursor } => {
                 self.on_quick_menu_button(btn, cursor);
+                if self.screen != prev_screen {
+                    self.transition_t = 0.0;
+                }
                 return;
             }
             Modal::AppOptions { app_idx, cursor } => {
                 self.on_app_options_button(btn, app_idx, cursor);
+                if self.screen != prev_screen {
+                    self.transition_t = 0.0;
+                }
                 return;
             }
             Modal::None => {}
@@ -842,6 +901,9 @@ impl LauncherApp {
             Screen::NowPlaying => self.on_now_playing_button(btn),
             Screen::SettingsGrid => self.on_settings_grid_button(btn),
             Screen::AboutBanana => self.on_about_button(btn),
+        }
+        if self.screen != prev_screen {
+            self.transition_t = 0.0;
         }
     }
 
@@ -1295,7 +1357,22 @@ impl LauncherApp {
                 self.screen = Screen::Home;
                 self.pending_cues.push(Cue::Back);
             }
+            Button::Y => {
+                if self.host.is_secondary() || self.unlocked_tools_count() < 6 {
+                    self.screen = Screen::SetupGuide;
+                    self.pending_cues.push(Cue::Select);
+                }
+            }
             Button::A => {
+                if self.host.is_secondary() && !self.tool_card_unlocked(self.tools_cursor) {
+                    let msg = self.lang().t(
+                        "Set as Home Launcher to unlock (press Y for guide)",
+                        "需设为主屏启动器后解锁（按 Y 查看 3 步引导）",
+                    );
+                    self.toast(msg, false);
+                    self.pending_cues.push(Cue::Notify);
+                    return;
+                }
                 self.pending_cues.push(Cue::Select);
                 match self.tools_cursor {
                     0 => self.open_files_screen(),
@@ -1879,6 +1956,17 @@ impl LauncherApp {
                         self.save_if_enabled();
                         self.pending_cues.push(Cue::Select);
                     }
+                    QuickItem::MenuMusic => {
+                        self.saved.bgm = !self.saved.bgm;
+                        self.save_if_enabled();
+                        self.pending_cues.push(Cue::Select);
+                    }
+                    QuickItem::HiddenApps => {
+                        self.saved.show_hidden = !self.saved.show_hidden;
+                        self.save_if_enabled();
+                        self.rebuild_shelves_preserving_focus();
+                        self.pending_cues.push(Cue::Select);
+                    }
                     QuickItem::OpenStore if btn == Button::A => {
                         self.modal = Modal::None;
                         if self.host.can("system.open") {
@@ -2003,6 +2091,35 @@ impl LauncherApp {
                         };
                         self.toast(msg, false);
                         self.pending_cues.push(Cue::Fav);
+                    }
+                    AppOption::TogglePin => {
+                        let pinned = self.saved.toggle_pin(&app.id);
+                        self.save_if_enabled();
+                        self.rebuild_shelves_preserving_focus();
+                        let msg = if pinned {
+                            self.lang()
+                                .t("Pinned to front of shelves", "已置顶到货架前排")
+                        } else {
+                            self.lang().t("Unpinned from front", "已取消置顶")
+                        };
+                        self.toast(msg, false);
+                        self.pending_cues.push(Cue::Fav);
+                    }
+                    AppOption::ToggleHide => {
+                        let hidden = self.saved.toggle_hidden(&app.id);
+                        self.save_if_enabled();
+                        self.rebuild_shelves_preserving_focus();
+                        let msg = if hidden {
+                            self.lang().t(
+                                "App hidden (reveal anytime in START Menu)",
+                                "已隐藏应用（可在 START 菜单随时恢复）",
+                            )
+                        } else {
+                            self.lang()
+                                .t("App restored to shelves", "已取消隐藏并恢复显示")
+                        };
+                        self.toast(msg, false);
+                        self.pending_cues.push(Cue::Back);
                     }
                     AppOption::SystemDetail => {
                         let target = if app.is_service() {
@@ -2447,5 +2564,90 @@ mod tests {
                 .local_last_played
                 .contains_key("io.gizlet.overeaten")
         );
+    }
+
+    #[test]
+    fn secondary_tools_show_locked_state_and_y_opens_setup_guide() {
+        use crate::host::BrokerHost;
+
+        let broker = BrokerHost::mock_for_test(Vec::new(), None);
+        let mut app = LauncherApp::new(HostClient::Broker(Box::new(broker)), false, true);
+        assert_eq!(app.unlocked_tools_count(), 0);
+        assert!(!app.status.volume_known);
+
+        app.screen = Screen::Tools;
+        app.tools_cursor = 0;
+        app.on_button(Button::A);
+        // Should stay on Tools with a friendly unlock toast rather than failing in Files screen
+        assert_eq!(app.screen, Screen::Tools);
+        assert!(app.toast.is_some());
+
+        // Pressing Y opens the 3-step Home Launcher Setup Guide and triggers transition
+        app.transition_t = 1.0;
+        app.on_button(Button::Y);
+        assert_eq!(app.screen, Screen::SetupGuide);
+        assert!(app.transition_t < 0.01);
+    }
+
+    #[test]
+    fn pin_hide_bgm_and_streaming_store_updates() {
+        let host = HostClient::standalone("zh-CN");
+        let mut app = LauncherApp::new(host, false, true);
+        let all_idx = app
+            .shelves
+            .iter()
+            .position(|s| s.kind == ShelfKind::AllApps)
+            .unwrap();
+        let initial_count = app.shelves[all_idx].app_indices.len();
+
+        // Hide the 2nd app via AppOptions modal
+        let target_app_idx = app.shelves[all_idx].app_indices[1];
+        let target_id = app.apps[target_app_idx].id.clone();
+        let opts = app.app_options(target_app_idx);
+        let hide_pos = opts
+            .iter()
+            .position(|&o| o == AppOption::ToggleHide)
+            .unwrap();
+        app.modal = Modal::AppOptions {
+            app_idx: target_app_idx,
+            cursor: hide_pos,
+        };
+        app.on_button(Button::A);
+        assert!(app.saved.hidden.contains(&target_id));
+        let all_after = app
+            .shelves
+            .iter()
+            .find(|s| s.kind == ShelfKind::AllApps)
+            .unwrap();
+        assert_eq!(all_after.app_indices.len(), initial_count - 1);
+
+        // Quick menu now surfaces HiddenApps & MenuMusic
+        let qitems = app.quick_items();
+        assert!(qitems.contains(&QuickItem::HiddenApps));
+        assert!(qitems.contains(&QuickItem::MenuMusic));
+
+        // Streaming store progress & icon cache attachment
+        app.apply_store_icon_cached("io.gizlet.overeaten", "/tmp/fake-icon.png".into());
+        assert_eq!(
+            app.store_picks
+                .iter()
+                .find(|p| p.id == "io.gizlet.overeaten")
+                .unwrap()
+                .cached_icon_path
+                .as_deref(),
+            Some("/tmp/fake-icon.png")
+        );
+        app.apply_store_action_update(StoreActionUpdate::Progress {
+            label: "吃吃吃".into(),
+            detail: "Downloading 45%".into(),
+        });
+        assert_eq!(
+            app.store_status_text.as_deref(),
+            Some("吃吃吃: Downloading 45%")
+        );
+        app.apply_store_action_update(StoreActionUpdate::Done(StoreActionResult::Deferred {
+            label: "吃吃吃".into(),
+        }));
+        assert!(app.store_status_text.is_none());
     }
 }

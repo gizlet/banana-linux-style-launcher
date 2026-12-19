@@ -1,5 +1,5 @@
 id = "io.gizlet.banana-style-launcher"
-version = "0.1.2"
+version = "0.1.3"
 name = "Banana Style Launcher"
 kind = "app"
 category = "app"
@@ -15,7 +15,7 @@ permissions = [
   "saves.manage",
   "packages.manage",
 ]
-description = "Full-featured BananaOS-inspired pixel-art launcher for Gizlet OS. Works immediately on direct open with real apps, Carousel & Grid views, 4-tab Store install/update, A-Z search, Dark/Light themes & 7 accents — or set as Home Screen for full device, file, save & storage control."
+description = "Full-featured BananaOS-inspired pixel-art launcher for Gizlet OS. Works immediately on direct open with real apps, Carousel & Grid views, Pin/Hide organization, 4-tab Store with real icons & live installs, A-Z/Pinyin search, optional 8-bit BGM, and full Home Screen controls."
 color = "#F0B429"
 pattern = "store/pattern.png"
 license = "MIT"
@@ -37,7 +37,7 @@ screenshots = [
 zh-CN = "香蕉像素启动器"
 
 [descriptions]
-zh-CN = "致敬 BananaOS 的质子 OS 全功能像素风启动器：直接打开即可浏览与启动全部已安装应用，支持轮播/网格双视图、商店四标签安装更新、A-Z 快筛、暗/浅双主题与 7 种强调色；设为系统主屏启动器后更可解锁全部设备控制、外部文件、存档保险箱与存储管理工具。"
+zh-CN = "致敬 BananaOS 的质子 OS 全功能像素风启动器：直接打开即可浏览与启动全部已安装应用，支持轮播/网格双视图、应用置顶与隐藏、四标签商店（真实图标缓存与实时安装进度）、A-Z 与中文拼音快筛、可选 8-Bit 菜单音乐、暗/浅双主题与 7 种强调色；设为主屏更解锁完整设备、文件、存档与存储管理。"
 
 [about]
 en = "store/about.en.md"
@@ -80,8 +80,8 @@ actions = { zh-CN = "下一货架/翻页/页签（R2 切换排序或商店/搜�
 
 [[controls]]
 button = "select"
-action = "Open A-Z quick filter and scoped search"
-actions = { zh-CN = "打开 A-Z 字母快速筛选与分类搜索" }
+action = "Open A-Z / Pinyin quick filter and scoped search"
+actions = { zh-CN = "打开 A-Z / 中文拼音快速筛选与分类搜索" }
 
 [[controls]]
 button = "start"

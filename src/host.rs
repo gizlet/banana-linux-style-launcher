@@ -416,6 +416,7 @@ pub struct DeviceStatus {
     pub usb_sharing: bool,
     pub bluetooth_connected: u64,
     pub volume: u8,
+    pub volume_known: bool,
     pub muted: bool,
     pub audio_output: String,
     pub brightness: u8,
@@ -433,6 +434,7 @@ impl Default for DeviceStatus {
             usb_sharing: false,
             bluetooth_connected: 0,
             volume: 60,
+            volume_known: false,
             muted: false,
             audio_output: "speaker".into(),
             brightness: 70,
@@ -467,6 +469,7 @@ impl DeviceStatus {
         if let Some(a) = v.get("audio").filter(|x| x.is_object()) {
             if let Some(vol) = a["volume"].as_u64() {
                 self.volume = vol.min(100) as u8;
+                self.volume_known = true;
             }
             self.muted = a["muted"].as_bool().unwrap_or(false);
             if let Some(out) = a["output"].as_str() {
@@ -945,6 +948,7 @@ impl StandaloneHost {
             usb_sharing: false,
             bluetooth_connected: 1,
             volume: 65,
+            volume_known: true,
             muted: false,
             audio_output: "speaker".into(),
             brightness: 75,
@@ -1388,6 +1392,23 @@ pub fn read_sysfs_status() -> DeviceStatus {
                     };
                     status.network_kind = Some(kind.into());
                     if kind == "wifi" {
+                        if let Ok(wireless) = std::fs::read_to_string("/proc/net/wireless") {
+                            for line in wireless.lines().skip(2) {
+                                if let Some((iface, rest)) = line.split_once(':')
+                                    && iface.trim() == name
+                                    && let Some(qual_tok) = rest.split_whitespace().nth(1)
+                                    && let Ok(qual) = qual_tok.trim_end_matches('.').parse::<f32>()
+                                {
+                                    let pct = if qual <= 70.0 {
+                                        ((qual / 70.0) * 100.0).round()
+                                    } else {
+                                        qual.min(100.0).round()
+                                    };
+                                    status.network_signal = Some(pct.clamp(0.0, 100.0) as u8);
+                                    break;
+                                }
+                            }
+                        }
                         break;
                     }
                 }

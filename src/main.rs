@@ -277,14 +277,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Background `gizlet store updates` check for Secondary mode (never blocks cold startup).
     let (updates_tx, updates_rx) = mpsc::channel();
     if !is_capture && app.host.is_secondary() {
+        let utx = updates_tx.clone();
         std::thread::spawn(move || {
             if let Ok(ids) = fetch_store_updates() {
-                let _ = updates_tx.send(ids);
+                let _ = utx.send(ids);
             }
         });
     }
 
-    let (store_act_tx, store_act_rx) = mpsc::channel();
+    let (store_act_tx, store_act_rx) = mpsc::channel::<store::StoreActionUpdate>();
+    let (store_icon_tx, store_icon_rx) = mpsc::channel::<(String, String)>();
 
     let other_audio = if is_capture {
         OtherAudio::default()
@@ -353,7 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rl::SetTargetFPS(60);
     }
 
-    let sounds = SoundBank::load(&assets_dir.join("sounds"), !is_capture);
+    let mut sounds = SoundBank::load(&assets_dir.join("sounds"), !is_capture);
     let mut renderer = Renderer::with_initial_app(assets_dir.clone(), Some(&app));
 
     let (init_sw, init_sh) = unsafe { (rl::GetScreenWidth().max(1), rl::GetScreenHeight().max(1)) };
@@ -394,6 +396,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut prev_stick_dir = [false; 4];
     let mut dir_hold_timer = [0.0f32; 4];
     let mut last_time = unsafe { rl::GetTime() };
+    // Prime input state & brief return-from-app debounce so buttons held when exiting
+    // a launched game (e.g. B / FN) never trigger accidental actions on frame 1.
+    let _ = input.read(last_time);
+    let mut input_guard = if args.return_app.is_some() {
+        0.22f32
+    } else {
+        0.10f32
+    };
     let mut last_sysfs_poll = Instant::now();
 
     while !app.should_exit && !unsafe { rl::WindowShouldClose() } {
@@ -407,6 +417,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.lib_grid_cols = lib_grid_cols_for_size(sw, sh);
         app.other_audio = other_audio.playing();
         app.tick(dt);
+        sounds.update_bgm(app.saved.bgm, app.other_audio);
 
         if app.host.is_secondary() && last_sysfs_poll.elapsed() >= Duration::from_secs(3) {
             if let Some(st) = app.host.refresh_broker_status() {
@@ -416,25 +427,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Ok(found) = picks_rx.try_recv() {
+            // Spawn a single background icon-cache worker for uninstalled Store apps.
+            let missing: Vec<(String, String)> = found
+                .iter()
+                .filter(|p| p.cached_icon_path.is_none())
+                .filter_map(|p| p.icon_url.clone().map(|u| (p.id.clone(), u)))
+                .collect();
             app.set_store_picks(found);
+            if !missing.is_empty() {
+                let itx = store_icon_tx.clone();
+                std::thread::spawn(move || {
+                    for (id, url) in missing {
+                        if let Some(path) = store::download_pick_icon(&id, &url)
+                            && itx.send((id, path)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        while let Ok((id, path)) = store_icon_rx.try_recv() {
+            app.apply_store_icon_cached(&id, path);
         }
         if let Ok(update_ids) = updates_rx.try_recv() {
             app.apply_store_updates(&update_ids);
         }
-        if let Ok(act_res) = store_act_rx.try_recv() {
-            app.apply_store_action_result(act_res);
+        while let Ok(upd) = store_act_rx.try_recv() {
+            let installed_ok = matches!(
+                upd,
+                store::StoreActionUpdate::Done(store::StoreActionResult::Installed { .. })
+            );
+            app.apply_store_action_update(upd);
+            if installed_ok && app.host.is_secondary() {
+                let utx = updates_tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(ids) = fetch_store_updates() {
+                        let _ = utx.send(ids);
+                    }
+                });
+            }
         }
         if let Some((repo, upgrade_id, label)) = app.pending_store_action.take() {
             let tx = store_act_tx.clone();
+            let prog_tx = store_act_tx.clone();
+            let prog_label = label.clone();
             std::thread::spawn(move || {
-                let res = store::broker_install_or_upgrade(&repo, upgrade_id.as_deref(), &label);
-                let _ = tx.send(res);
+                let res = store::broker_install_or_upgrade_streaming(
+                    &repo,
+                    upgrade_id.as_deref(),
+                    &label,
+                    move |detail| {
+                        let _ = prog_tx.send(store::StoreActionUpdate::Progress {
+                            label: prog_label.clone(),
+                            detail,
+                        });
+                    },
+                );
+                let _ = tx.send(store::StoreActionUpdate::Done(res));
             });
         }
 
         let frame = input.read(now);
         let mut presses = frame.presses;
         let mut held = frame.mapped.buttons;
+
+        // Suppress residual button presses briefly on cold boot / return from launched game.
+        if input_guard > 0.0 {
+            input_guard = (input_guard - dt).max(0.0);
+            presses.fill(false);
+            held.fill(false);
+        }
 
         // Left analog stick doubles as D-pad navigation with clean edge detection.
         let (sx, sy) = frame.mapped.sticks[0];
@@ -668,13 +731,9 @@ fn capture_multi_sizes(
     std::fs::create_dir_all(dir)?;
     app.saved.favorites.insert("io.gizlet.overeaten".into());
     app.saved.favorites.insert("io.gizlet.rustcraft".into());
-    app.shelves = banana_style_launcher::state::build_shelves(
-        &app.apps,
-        &app.saved.favorites,
-        app.saved.sort_mode,
-        app.lang(),
-        false,
-    );
+    app.saved.pinned.insert("io.gizlet.overeaten".into());
+    app.shelves =
+        banana_style_launcher::state::build_shelves(&app.apps, &app.saved, app.lang(), false);
     let games_idx = app
         .shelves
         .iter()
@@ -710,6 +769,7 @@ fn capture_multi_sizes(
             app.screen = scr;
             app.saved.library_view = view;
             app.modal = Modal::None;
+            app.transition_t = 1.0;
             // Warm glyphs on pass 1, then capture exact clean pass 2 into the RenderTexture2D.
             for _ in 0..2 {
                 renderer.prepare_frame(app);
@@ -735,13 +795,9 @@ fn capture_store_screenshots(
     app.saved.favorites.insert("io.gizlet.overeaten".into());
     app.saved.favorites.insert("io.gizlet.rustcraft".into());
     app.saved.favorites.insert("io.gizlet.little-prince".into());
-    app.shelves = banana_style_launcher::state::build_shelves(
-        &app.apps,
-        &app.saved.favorites,
-        app.saved.sort_mode,
-        app.lang(),
-        false,
-    );
+    app.saved.pinned.insert("io.gizlet.overeaten".into());
+    app.shelves =
+        banana_style_launcher::state::build_shelves(&app.apps, &app.saved, app.lang(), false);
     app.grid_cols = grid_cols_for_size(w, h);
     app.lib_grid_cols = lib_grid_cols_for_size(w, h);
 
@@ -799,11 +855,11 @@ fn capture_store_screenshots(
     app.modal = Modal::QuickMenu { cursor: 2 };
     snap(app, renderer, "05-quick-menu.png")?;
 
-    // 6. A-Z Quick Filter & Search screen
+    // 6. A-Z / Pinyin Quick Filter & Search screen
     app.modal = Modal::None;
-    app.screen = Screen::Search;
-    app.search_letter_idx = 0;
-    app.search_cursor = 0;
+    app.screen = Screen::Home;
+    app.on_button(Button::Select);
+    app.transition_t = 1.0;
     snap(app, renderer, "06-search-filter.png")?;
 
     // 7. About BananaOS & Website QR attribution screen
